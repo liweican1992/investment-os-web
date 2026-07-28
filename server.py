@@ -222,6 +222,27 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
     )
     if duplicate:
         errors.append(f"已有相同任务正在{ '排队' if duplicate.get('status') == 'queued' else '运行' }（{duplicate.get('id')}）。")
+    refresh = data.get("last_quote_refresh") or {}
+    quotes = refresh.get("quotes") or {}
+
+    def instrument_preview(item: dict[str, Any], is_position: bool) -> dict[str, Any]:
+        symbol = str(item.get("symbol", ""))
+        quote = quotes.get(symbol) or {}
+        return {
+            "symbol": symbol,
+            "name": item.get("name") or quote.get("name") or symbol,
+            "quantity": item.get("quantity") if is_position else None,
+            "close": quote.get("close", item.get("close")),
+            "change_pct": quote.get("change_pct"),
+            "market_value": item.get("market_value") if is_position else None,
+            "quote_asof": quote.get("date") and f"{quote.get('date')} {quote.get('time', '')}".strip() or item.get("quote_asof"),
+        }
+
+    preview = {
+        "indexes": [{"name": name, **item} for name, item in (refresh.get("indexes") or {}).items()],
+        "positions": [instrument_preview(item, True) for item in data["positions"]],
+        "watchlist": [instrument_preview(item, False) for item in data["watchlist"]],
+    }
     return {
         "can_start": not errors,
         "market": market,
@@ -230,6 +251,7 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "positions_count": len(data["positions"]),
         "watchlist_count": len(data["watchlist"]),
         "quote_refresh": data.get("last_quote_refresh"),
+        "preview": preview,
         "refresh_before_freeze": refresh_before_freeze,
         "duplicate": duplicate,
         "warnings": warnings,

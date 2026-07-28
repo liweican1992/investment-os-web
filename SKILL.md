@@ -35,4 +35,9 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 
 网页任务先展示预检确认，再运行本机已登录的 `codex exec`。A 股“收盘复盘”固定路由到已安装的 `$a-share-portfolio-close-review`：以本次 `context.json` 的持仓、观察池与行情为唯一事实，不读取旧报告覆盖快照，不自动写入外部决策台账。其他任务优先调用 `$portfolio-intelligence-hub` 和相关研究 Skills。没有 `codex` 命令时，任务会保留为待处理，不伪造结果。
 
+### 行情职责
+
+- A 股收盘复盘由网页服务在冻结前调用行情适配器刷新持仓、观察池和大盘指数；预检可展开查看当前保存的参考报价。
+- 已开始运行的复盘 Skill 不主动重新拉取行情，只能使用 `context.json` 的冻结事实。这样报告可以被复核，且不会在执行中因为报价更新改变结论依据。
+
 不执行交易，不在未获用户同意时将工作区暴露到局域网或公网，不将密钥写入工作区。

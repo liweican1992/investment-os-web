@@ -230,12 +230,19 @@ function preflightFacts(preflight) {
     ? "确认后会先刷新行情，再冻结快照"
     : quote ? `将冻结最近行情：${escapeHtml(quote.provider || "—")} · ${escapeHtml(quote.fetched_at || "—")}` : "将冻结当前组合；尚无已保存的行情快照";
   const notices = [...preflight.errors.map((text) => `<li class="error">${escapeHtml(text)}</li>`), ...preflight.warnings.map((text) => `<li class="warning">${escapeHtml(text)}</li>`)].join("");
-  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
+  const price = (item) => item.close === undefined || item.close === null ? "—" : number(item.close);
+  const change = (item) => Number.isFinite(Number(item.change_pct)) ? `<em class="${Number(item.change_pct) >= 0 ? "up" : "down"}">${signedPercent(item.change_pct)}</em>` : "";
+  const instruments = (items, kind) => items.length ? items.map((item) => `<li><div><b>${escapeHtml(item.name || item.symbol || "—")}</b><span>${escapeHtml(item.symbol || "—")}${kind === "position" ? ` · ${number(item.quantity)} 份` : ""}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">无</li>`;
+  const indexes = (preflight.preview?.indexes || []).length ? preflight.preview.indexes.map((item) => `<li><div><b>${escapeHtml(item.name || "—")}</b><span>${escapeHtml(item.provider || quote?.provider || "—")}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">尚无已保存指数快照</li>`;
+  const detailsLabel = preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再刷新）" : "查看将被冻结的行情明细";
+  const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(quote?.provider || "—")} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${preflight.refresh_before_freeze ? " · 最终冻结前将重新抓取" : ""}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
+  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
 }
 
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
-  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p></div>${preflightFacts(preflight)}<p class="modal-footnote">确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button><button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
+  const frozenNote = preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。复盘 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
+  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p></div>${preflightFacts(preflight)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button><button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
   $("#confirm-analysis")?.addEventListener("click", () => runAnalysis(payload));
 }
 
