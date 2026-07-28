@@ -884,12 +884,24 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "trade": trade, "position": updated})
                 return
             if self.path == "/api/analysis-preflight":
+                market = str(body.get("market", "a-share"))
+                analysis_type = str(body.get("analysis_type", "morning"))
+                refreshed = False
+                if body.get("refresh_quotes") and market == "a-share" and analysis_type == "close-review":
+                    refresh_a_share_quotes(self.paths)
+                    refreshed = True
+                if body.get("refresh_quotes") and market == "us" and analysis_type == "morning":
+                    refresh_us_market_indexes(self.paths)
+                    refreshed = True
                 preflight = analysis_preflight(
                     self.paths,
-                    str(body.get("market", "a-share")),
-                    str(body.get("analysis_type", "morning")),
+                    market,
+                    analysis_type,
                     str(body.get("target", "")),
                 )
+                if refreshed:
+                    preflight["quotes_refreshed"] = True
+                    preflight["refresh_before_freeze"] = False
                 self.send_json(preflight)
                 return
             if self.path == "/api/analyze":
@@ -900,10 +912,17 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 if not preflight["can_start"]:
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
+                use_preflight_quotes = bool(body.get("use_preflight_quotes"))
                 if market == "a-share" and analysis_type == "close-review":
-                    quote_refresh, _ = refresh_a_share_quotes(self.paths)
+                    if use_preflight_quotes:
+                        quote_refresh = get_market_data(self.paths, market).get("last_quote_refresh")
+                    else:
+                        quote_refresh, _ = refresh_a_share_quotes(self.paths)
                 if market == "us" and analysis_type == "morning":
-                    quote_refresh, _ = refresh_us_market_indexes(self.paths)
+                    if use_preflight_quotes:
+                        quote_refresh = get_market_data(self.paths, market).get("last_quote_refresh")
+                    else:
+                        quote_refresh, _ = refresh_us_market_indexes(self.paths)
                 run_id = uuid.uuid4().hex[:12]
                 run_dir = self.paths["analyses"] / today() / run_id
                 run_dir.mkdir(parents=True, exist_ok=False)
