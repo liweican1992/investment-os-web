@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Investment OS · 本机投资工作台</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Serif+SC:wght@500;600;700;900&family=Source+Han+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="report-links.css" />
+    <link rel="stylesheet" href="market-snapshot.css" />
+  </head>
+  <body>
+    <div class="texture"></div>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="#overview" data-view="overview"><span class="brand-symbol">↗</span><span>Investment<br />OS</span></a>
+        <nav class="main-nav" aria-label="主导航">
+          <button class="nav-item active" data-view="overview"><span>01</span>今日工作台</button>
+          <button class="nav-item" data-view="portfolio"><span>02</span>组合与观察池</button>
+          <button class="nav-item" data-view="studio"><span>03</span>手动分析</button>
+          <button class="nav-item" data-view="history"><span>04</span>分析记录</button>
+          <button class="nav-item" data-view="sources"><span>05</span>数据与工作区</button>
+        </nav>
+        <div class="sidebar-footer"><span class="live-dot"></span>LOCAL-FIRST<br /><b>FACT / VIEW / TEST</b></div>
+      </aside>
+      <main class="main-content">
+        <header class="utility-bar">
+          <div id="workspace-label" class="workspace-label">正在连接本机工作区</div>
+          <div class="utility-actions"><span id="codex-status" class="codex-status">检查 Codex 中</span><button class="icon-button" id="refresh-all" title="刷新 A 股行情并重新载入数据">↻</button></div>
+        </header>
+
+        <section class="view active" id="view-overview">
+          <div class="page-heading hero-heading"><div><p class="kicker">LOCAL INVESTMENT OPERATING SYSTEM</p><h1>今天，<em>只做有证据的判断。</em></h1></div><p class="lead">持仓、观察池、数据快照与分析结论都保存在你的本机工作区。</p></div>
+          <div class="market-pulse" id="market-pulse"></div>
+          <section class="index-strip" id="index-strip" aria-live="polite"></section>
+          <section class="index-strip market-us" id="us-index-strip" aria-live="polite"></section>
+          <div class="section-heading"><div><p class="kicker">NEXT ACTION</p><h2>从一个清晰任务开始</h2></div><button class="quiet-button" data-view="studio">打开分析台 →</button></div>
+          <div class="action-grid">
+            <button class="action-card warm" data-quick="a-share:morning"><span class="card-number">01</span><b>生成 A 股晨报</b><small>真实持仓 + 观察池 + 盘前待验证项</small><i>→</i></button>
+            <button class="action-card dark" data-quick="us:morning"><span class="card-number">02</span><b>生成美股晨报</b><small>持仓、观察池和隔夜信息</small><i>→</i></button>
+            <button class="action-card pale" data-quick="a-share:close-review"><span class="card-number">03</span><b>开始 A 股复盘</b><small>冻结收盘事实，形成下一日纪律</small><i>→</i></button>
+          </div>
+          <div class="section-heading compact"><div><p class="kicker">RECENT RUNS</p><h2>最近的分析记录</h2></div><button class="quiet-button" data-view="history">查看全部 →</button></div>
+          <div class="analysis-list" id="overview-analyses"></div>
+        </section>
+
+        <section class="view" id="view-portfolio">
+          <div class="page-heading"><div><p class="kicker">PORTFOLIO / WATCHLIST</p><h1>组合与<em>观察池</em></h1></div><p class="lead">网页是日常编辑入口；文件是唯一事实来源。</p></div>
+          <div class="market-tabs" role="tablist"><button class="market-tab active" data-market="a-share">A 股</button><button class="market-tab" data-market="us">美股</button></div>
+          <div class="save-row"><span id="market-updated" class="muted-copy"></span><button class="outline-button" id="add-position">+ 新增持仓</button><button class="primary-button" id="save-market">保存变更</button></div>
+          <section class="editor-block"><div class="section-heading compact"><div><p class="kicker">TRUE POSITIONS</p><h2>真实持仓</h2></div><span id="position-count" class="count-pill"></span></div><div class="table-shell"><table><thead><tr><th>代码</th><th>名称</th><th>数量</th><th>成本</th><th>最新价</th><th>市值</th><th></th></tr></thead><tbody id="position-editor"></tbody></table></div></section>
+          <section class="watch-section"><div class="section-heading compact"><div><p class="kicker">WATCHLIST</p><h2 id="watch-heading">A 股观察池与条件</h2><p id="watch-help" class="muted-copy">只记录未持有但持续研究的标的；保存后会进入对应市场的晨报和复盘。</p></div><button class="outline-button" id="add-watch">+ 新增标的</button></div><div id="watch-editor" class="watch-editor"></div></section>
+        </section>
+
+        <section class="view" id="view-studio">
+          <div class="page-heading"><div><p class="kicker">MANUAL ANALYSIS DESK</p><h1>让 Codex <em>开始研究。</em></h1></div><p class="lead">运行前会自动冻结组合与观察池快照。所有结果可回溯。</p></div>
+          <div class="studio-layout"><form id="analysis-form" class="analysis-form"><label>市场<select id="analysis-market"><option value="a-share">A 股</option><option value="us">美股</option></select></label><label>分析类型<select id="analysis-type"><option value="morning">晨报</option><option value="close-review">收盘复盘</option><option value="research">单股深度研究</option></select></label><label>目标（深度研究时填写标的）<input id="analysis-target" placeholder="例如：600350 / 山东高速" /></label><label>本次特别关注<textarea id="analysis-notes" placeholder="例如：验证观察池的首笔建仓条件；强调公告与现金流证据。"></textarea></label><div class="form-note"><span>◎</span> 将通过本机已登录的 Codex CLI 调用已安装的投资 Skills，不发送数据到额外模型 API。</div><button class="primary-button large" type="submit">冻结快照并开始分析 <span>→</span></button></form><aside class="run-guide"><p class="kicker">RUN PROTOCOL</p><ol><li>保存当前组合文件</li><li>冻结当次输入快照</li><li>路由至安装的 Skills</li><li>归档 Markdown 与结构化元数据</li></ol><div class="warning-note"><b>研究工具，不是交易执行器。</b><br />输出只能作为条件化研究结论，不能直接执行交易。</div></aside></div>
+          <div class="section-heading compact"><div><p class="kicker">LIVE QUEUE</p><h2>任务状态</h2></div><button class="quiet-button" id="poll-runs">刷新状态 ↻</button></div><div class="analysis-list" id="live-analyses"></div>
+        </section>
+
+        <section class="view" id="view-history">
+          <div class="page-heading"><div><p class="kicker">ANALYSIS ARCHIVE</p><h1>分析<em>记录</em></h1></div><p class="lead">每一条记录都包含当时输入、执行路径、结果与失败原因。</p></div>
+          <div class="filters"><select id="history-market"><option value="all">全部市场</option><option value="a-share">A 股</option><option value="us">美股</option></select><select id="history-status"><option value="all">全部状态</option><option value="completed">已完成</option><option value="running">进行中</option><option value="queued">排队中</option><option value="failed">失败</option><option value="blocked">待处理</option></select></div>
+          <div class="history-layout"><div id="history-analyses" class="analysis-list full"></div><article id="analysis-detail" class="analysis-detail"><p class="empty-state">选择一条分析记录，查看冻结输入与研究结果。</p></article></div>
+        </section>
+
+        <section class="view" id="view-sources">
+          <div class="page-heading"><div><p class="kicker">LOCAL WORKSPACE</p><h1>数据在<em>你的文件夹里。</em></h1></div><p class="lead">程序目录与个人投资数据分离；复制工作区即可迁移或备份。</p></div>
+          <div class="workspace-card"><p class="kicker">ACTIVE WORKSPACE</p><code id="workspace-path">—</code><div class="workspace-tree"><span>workspace.yaml</span><span>portfolios/<i>a-share.yaml · us.yaml · watchlists/</i></span><span>market-data/<i>按日期保存行情快照</i></span><span>analyses/<i>输入、执行记录、Markdown 结果</i></span><span>journal/ · reports/ · backtests/ · exports/ · backups/ · logs/</span></div></div>
+          <div class="source-grid"><article><p class="kicker">A 股第一期</p><h3>公开源适配器</h3><p>新浪实时行情兜底；东方财富用于日线与板块。每次分析应记录抓取时间和来源。</p></article><article><p class="kicker">美股第一期</p><h3>OpenBB / yfinance</h3><p>沿用现有晨报的 OpenBB SDK + yfinance 兜底逻辑；不依赖常驻 OpenBB REST 服务。</p></article><article><p class="kicker">NEXT</p><h3>回测底座</h3><p>分析快照、决策日志和历史行情会分层保存，后续可先做观点验证，再做规则化策略回测。</p></article></div>
+        </section>
+      </main>
+    </div>
+    <div id="modal-root"></div><div id="toast" class="toast"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

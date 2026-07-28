@@ -1,0 +1,46 @@
+# Investment OS Web
+
+当前版本：`0.1.0`
+
+本机优先的投资工作台。网页维护 A 股和美股的持仓/观察池；每一次手动分析都会冻结输入快照，再使用本机已登录的 Codex 调用现有投资研究 Skills。
+
+## 运行
+
+```bash
+python3 server.py
+```
+
+访问 [http://127.0.0.1:8766](http://127.0.0.1:8766)。默认个人工作区是 `Documents/InvestmentOS`，可改为：
+
+```bash
+python3 server.py --workspace /absolute/path/to/InvestmentOS
+```
+
+程序只监听本机回环地址。首次启动会创建：
+
+```text
+InvestmentOS/
+├── portfolios/                 # A 股 / 美股真实持仓与观察池
+├── analyses/                   # 每次运行的输入快照、状态、Markdown 结果
+├── market-data/                # 后续行情与公告原始快照
+├── journal/ reports/ backtests/
+└── exports/ backups/ logs/
+```
+
+首次运行时，如本机保留有旧的 `data.json`，会仅用其中的 A 股快照初始化新工作区；该迁移文件包含个人数据，不纳入 Git。之后工作区独立保存。美股持仓与观察池可直接从网页添加。
+
+## 版本库范围
+
+- 程序与 Web Skill：本仓库根目录。
+- 复盘子 Skill 源码：`skills/a-share-portfolio-close-review/`。
+- 交互评审记录：`docs/`。
+- 本机个人工作区 `Documents/InvestmentOS`、行情快照、分析报告与生成的 `dist/` 安装包不纳入 Git。
+
+发布前更新 `VERSION` 与 `CHANGELOG.md`，提交后创建对应 Git tag，例如 `v0.1.0`。复盘子 Skill 的运行副本位于 `~/.codex/skills/a-share-portfolio-close-review/`；发布时从仓库中的版本生成安装包并安装该副本。
+
+## 当前范围
+
+- 已实现：网页编辑、文件优先工作区、A 股/美股观察池、手动分析队列、Codex CLI 执行、分析档案。
+- 下一步：交易流水、分析预检、历史 Markdown 预览；随后才进入结构化决策记录与规则回测。
+
+研究工具不执行交易，分析内容不构成投资建议。

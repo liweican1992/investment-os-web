@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""Local-first server for the Investment OS prototype.
+
+The server intentionally relies only on Python's standard library.  Files with
+the .yaml suffix contain JSON, which is valid YAML 1.2, so the workspace stays
+portable without requiring PyYAML on a new Codex installation.
+"""
+
+from __future__ import annotations
+
+import argparse
+from html import escape
+import json
+import re
+import shutil
+import subprocess
+import threading
+import uuid
+from datetime import datetime
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+
+APP_ROOT = Path(__file__).resolve().parent
+SEED_FILE = APP_ROOT / "data.json"
+WRITE_LOCK = threading.RLock()
+
+
+def now() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def today() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
+def read_json(path: Path, fallback: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return fallback
+
+
+def write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def workspace_paths(workspace: Path) -> dict[str, Path]:
+    return {
+        "root": workspace,
+        "config": workspace / "workspace.yaml",
+        "portfolios": workspace / "portfolios",
+        "watchlists": workspace / "portfolios" / "watchlists",
+        "journal": workspace / "journal",
+        "market_data": workspace / "market-data",
+        "analyses": workspace / "analyses",
+        "reports": workspace / "reports",
+        "backtests": workspace / "backtests",
+        "exports": workspace / "exports",
+        "backups": workspace / "backups",
+        "logs": workspace / "logs",
+    }
+
+
+def seed_a_share() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    seed = read_json(SEED_FILE, {})
+    latest = seed.get("latestReview", {})
+    positions = latest.get("holdings", [])
+    watches = []
+    for item in latest.get("watch_signals", []):
+        watches.append(
+            {
+                "symbol": item.get("symbol", ""),
+                "name": item.get("name", ""),
+                "status": item.get("status", "watch"),
+                "thesis": item.get("trigger", ""),
+                "entry_condition": "",
+                "pause_condition": "",
+                "priority": "normal",
+            }
+        )
+    return positions, watches
+
+
+def backfill_seeded_watch_names(paths: dict[str, Path]) -> None:
+    """Upgrade the first local workspace without overwriting user-provided names."""
+    _, seed_watches = seed_a_share()
+    name_by_symbol = {item.get("symbol"): item.get("name") for item in seed_watches if item.get("symbol") and item.get("name")}
+    document = paths["watchlists"] / "a-share.yaml"
+    watchlist = read_json(document, {"market": "a-share", "items": []})
+    changed = False
+    for item in watchlist.get("items", []):
+        symbol = item.get("symbol")
+        if symbol in name_by_symbol and not str(item.get("name") or "").strip():
+            item["name"] = name_by_symbol[symbol]
+            changed = True
+    if changed:
+        watchlist["updated_at"] = now()
+        write_json(document, watchlist)
+
+
+def ensure_workspace(workspace: Path) -> None:
+    paths = workspace_paths(workspace)
+    for key, path in paths.items():
+        if key not in {"root", "config"}:
+            path.mkdir(parents=True, exist_ok=True)
+
+    if not paths["config"].exists():
+        write_json(
+            paths["config"],
+            {
+                "format": "investment-os/workspace-v1",
+                "created_at": now(),
+                "timezone": "Asia/Shanghai",
+                "markets": ["a-share", "us"],
+                "notes": "This JSON document is also valid YAML 1.2.",
+            },
+        )
+
+    a_positions, a_watches = seed_a_share()
+    defaults = {
+        paths["portfolios"] / "a-share.yaml": {"market": "a-share", "updated_at": now(), "positions": a_positions},
+        paths["watchlists"] / "a-share.yaml": {"market": "a-share", "updated_at": now(), "items": a_watches},
+        paths["portfolios"] / "us.yaml": {"market": "us", "updated_at": now(), "positions": []},
+        paths["watchlists"] / "us.yaml": {"market": "us", "updated_at": now(), "items": []},
+    }
+    for path, content in defaults.items():
+        if not path.exists():
+            write_json(path, content)
+    backfill_seeded_watch_names(paths)
+
+
+def market_document(paths: dict[str, Path], market: str, kind: str) -> Path:
+    if market not in {"a-share", "us"}:
+        raise ValueError("Unsupported market")
+    directory = paths["portfolios"] if kind == "portfolio" else paths["watchlists"]
+    return directory / f"{market}.yaml"
+
+
+def get_market_data(paths: dict[str, Path], market: str) -> dict[str, Any]:
+    portfolio = read_json(market_document(paths, market, "portfolio"), {"market": market, "positions": []})
+    watchlist = read_json(market_document(paths, market, "watchlist"), {"market": market, "items": []})
+    return {"market": market, "positions": portfolio.get("positions", []), "watchlist": watchlist.get("items", []), "last_quote_refresh": portfolio.get("last_quote_refresh")}
+
+
+def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for record_path in paths["analyses"].rglob("record.json"):
+        record = read_json(record_path, None)
+        if isinstance(record, dict):
+            records.append(record)
+    return sorted(records, key=lambda item: item.get("created_at", ""), reverse=True)
+
+
+def analysis_path(paths: dict[str, Path], analysis_id: str) -> Path | None:
+    if not re.fullmatch(r"[a-z0-9-]+", analysis_id):
+        return None
+    matches = list(paths["analyses"].glob(f"*/{analysis_id}/record.json"))
+    return matches[0].parent if matches else None
+
+
+def resolve_report_file(run_dir: Path | None) -> Path | None:
+    if not run_dir:
+        return None
+    for filename in ("result.html", "result.htm", "result.md", "result.markdown", "report.html", "report.htm", "report.md"):
+        candidate = run_dir / filename
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def inline_markdown(text: str) -> str:
+    """Render the small, safe Markdown subset commonly produced by reports."""
+    rendered = escape(text)
+    rendered = re.sub(r"`([^`]+)`", r"<code>\1</code>", rendered)
+    rendered = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", rendered)
+    rendered = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", rendered)
+
+    def link(match: re.Match[str]) -> str:
+        label, url = match.group(1), match.group(2)
+        if url.startswith(("https://", "http://")):
+            return f'<a href="{url}" target="_blank" rel="noopener">{label}</a>'
+        return label
+
+    return re.sub(r"\[([^\]]+)\]\(([^)]+)\)", link, rendered)
+
+
+def table_cells(line: str) -> list[str]:
+    return [inline_markdown(cell.strip()) for cell in line.strip().strip("|").split("|")]
+
+
+def is_table_divider(line: str) -> bool:
+    cells = [cell.strip().replace(":", "") for cell in line.strip().strip("|").split("|")]
+    return bool(cells) and all(cell and set(cell) == {"-"} for cell in cells)
+
+
+def render_markdown(content: str) -> str:
+    """A dependency-free renderer for headings, lists, tables, code and paragraphs."""
+    lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+        if not stripped:
+            index += 1
+            continue
+        if stripped.startswith("```"):
+            language = escape(stripped[3:].strip())
+            index += 1
+            code: list[str] = []
+            while index < len(lines) and not lines[index].strip().startswith("```"):
+                code.append(lines[index])
+                index += 1
+            code_content = escape("\n".join(code))
+            output.append(f'<pre><code class="language-{language}">{code_content}</code></pre>')
+            index += 1
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if heading:
+            level = len(heading.group(1))
+            output.append(f"<h{level}>{inline_markdown(heading.group(2))}</h{level}>")
+            index += 1
+            continue
+        if re.fullmatch(r"[-*_]{3,}", stripped):
+            output.append("<hr />")
+            index += 1
+            continue
+        if stripped.startswith(">"):
+            quote: list[str] = []
+            while index < len(lines) and lines[index].strip().startswith(">"):
+                quote.append(lines[index].strip()[1:].strip())
+                index += 1
+            output.append(f"<blockquote>{inline_markdown(' '.join(quote))}</blockquote>")
+            continue
+        if "|" in line and index + 1 < len(lines) and is_table_divider(lines[index + 1]):
+            headers = table_cells(line)
+            index += 2
+            rows: list[str] = []
+            while index < len(lines) and "|" in lines[index] and lines[index].strip():
+                cells = table_cells(lines[index])
+                rows.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
+                index += 1
+            output.append("<div class=\"table-wrap\"><table><thead><tr>" + "".join(f"<th>{cell}</th>" for cell in headers) + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
+            continue
+        list_match = re.match(r"^[-*+]\s+(.+)$", stripped)
+        ordered_match = re.match(r"^\d+[.)]\s+(.+)$", stripped)
+        if list_match or ordered_match:
+            ordered = bool(ordered_match)
+            items: list[str] = []
+            pattern = r"^\d+[.)]\s+(.+)$" if ordered else r"^[-*+]\s+(.+)$"
+            while index < len(lines):
+                item_match = re.match(pattern, lines[index].strip())
+                if not item_match:
+                    break
+                items.append(f"<li>{inline_markdown(item_match.group(1))}</li>")
+                index += 1
+            tag = "ol" if ordered else "ul"
+            output.append(f"<{tag}>{''.join(items)}</{tag}>")
+            continue
+        paragraph = [stripped]
+        index += 1
+        while index < len(lines):
+            candidate = lines[index].strip()
+            if not candidate or candidate.startswith(("#", ">", "```")) or re.match(r"^([-*+]|\d+[.)])\s+", candidate):
+                break
+            if "|" in lines[index] and index + 1 < len(lines) and is_table_divider(lines[index + 1]):
+                break
+            paragraph.append(candidate)
+            index += 1
+        output.append(f"<p>{inline_markdown(' '.join(paragraph))}</p>")
+    return "\n".join(output)
+
+
+def value_number(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def portfolio_summary(positions: list[dict[str, Any]]) -> dict[str, Any]:
+    value = sum(value_number(item.get("market_value")) or value_number(item.get("close")) * value_number(item.get("quantity")) for item in positions)
+    return {"positions": len(positions), "market_value": round(value, 2)}
+
+
+def sina_stock_symbol(symbol: str) -> str | None:
+    code = str(symbol).strip().upper().replace("SH", "").replace("SZ", "").replace(".", "")
+    if len(code) != 6 or not code.isdigit():
+        return None
+    if code.startswith(("6", "5", "9")):
+        return "sh" + code
+    if code.startswith(("0", "2", "3", "1")):
+        return "sz" + code
+    if code.startswith(("4", "8")):
+        return "bj" + code
+    return None
+
+
+def sina_request(symbols: list[str]) -> str:
+    request = Request(
+        "https://hq.sinajs.cn/list=" + ",".join(symbols),
+        headers={"Referer": "https://finance.sina.com.cn/", "User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    raw = urlopen(request, timeout=10).read()
+    try:
+        return raw.decode("gbk")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def fetch_a_share_market(symbols: list[str]) -> dict[str, Any]:
+    stock_symbols = [(symbol, sina_stock_symbol(symbol)) for symbol in symbols]
+    stock_symbols = [(symbol, sina) for symbol, sina in stock_symbols if sina]
+    quote_map: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    try:
+        response = sina_request([sina for _, sina in stock_symbols]) if stock_symbols else ""
+        for symbol, sina in stock_symbols:
+            match = re.search(rf'var hq_str_{re.escape(sina)}="([^"]*)"', response)
+            if not match or not match.group(1):
+                errors.append(f"{symbol}: 无行情返回")
+                continue
+            fields = match.group(1).split(",")
+            if len(fields) < 32:
+                errors.append(f"{symbol}: 行情字段不完整")
+                continue
+            try:
+                price, previous_close = float(fields[3]), float(fields[2])
+            except ValueError:
+                errors.append(f"{symbol}: 价格字段无效")
+                continue
+            if price <= 0:
+                errors.append(f"{symbol}: 无有效价格")
+                continue
+            quote_map[symbol] = {
+                "name": fields[0], "close": price, "previous_close": previous_close,
+                "change_pct": round((price / previous_close - 1) * 100, 2) if previous_close else None,
+                "date": fields[30], "time": fields[31], "provider": "sina",
+            }
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"个股行情请求失败：{exc}")
+
+    index_specs = {"上证指数": "s_sh000001", "深证成指": "s_sz399001", "创业板指": "s_sz399006", "沪深300": "s_sh000300"}
+    indexes: dict[str, dict[str, Any]] = {}
+    try:
+        response = sina_request(list(index_specs.values()))
+        for label, sina in index_specs.items():
+            match = re.search(rf'var hq_str_{re.escape(sina)}="([^"]*)"', response)
+            fields = match.group(1).split(",") if match and match.group(1) else []
+            if len(fields) >= 4:
+                indexes[label] = {"close": float(fields[1]), "change": float(fields[2]), "change_pct": float(fields[3]), "provider": "sina"}
+            else:
+                errors.append(f"{label}: 无指数行情返回")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"指数行情请求失败：{exc}")
+    return {"fetched_at": now(), "provider": "sina", "quotes": quote_map, "indexes": indexes, "errors": errors}
+
+
+def refresh_a_share_quotes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fetch and persist one A-share snapshot before the next analysis uses it."""
+    portfolio_path = market_document(paths, "a-share", "portfolio")
+    portfolio = read_json(portfolio_path, {"market": "a-share", "positions": []})
+    watchlist = read_json(market_document(paths, "a-share", "watchlist"), {"market": "a-share", "items": []})
+    symbols = [item.get("symbol", "") for item in portfolio.get("positions", []) + watchlist.get("items", [])]
+    snapshot = fetch_a_share_market(symbols)
+    for position in portfolio.get("positions", []):
+        quote = snapshot["quotes"].get(position.get("symbol"))
+        if not quote:
+            continue
+        position["name"] = position.get("name") or quote["name"]
+        position["close"] = quote["close"]
+        position["market_value"] = round(value_number(position.get("quantity")) * quote["close"], 2)
+        position["quote_asof"] = f"{quote['date']} {quote['time']}".strip()
+        position["quote_provider"] = quote["provider"]
+    portfolio["updated_at"] = now()
+    portfolio["last_quote_refresh"] = {
+        "fetched_at": snapshot["fetched_at"],
+        "provider": snapshot["provider"],
+        "indexes": snapshot["indexes"],
+        "quotes": snapshot["quotes"],
+        "errors": snapshot["errors"],
+    }
+    safe_time = datetime.now().astimezone().strftime("%H%M%S")
+    with WRITE_LOCK:
+        write_json(portfolio_path, portfolio)
+        write_json(paths["market_data"] / "a-share" / today() / f"quotes-{safe_time}.json", snapshot)
+    return snapshot, portfolio
+
+
+def fetch_us_market_indexes() -> dict[str, Any]:
+    """Fetch broad US indexes from Yahoo's public chart endpoint; no API key required."""
+    index_specs = {"标普 500": "%5EGSPC", "纳斯达克综合": "%5EIXIC", "道琼斯工业": "%5EDJI", "罗素 2000": "%5ERUT"}
+    indexes: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for label, symbol in index_specs.items():
+        try:
+            request = Request(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d",
+                headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+            )
+            payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
+            result = payload.get("chart", {}).get("result", [])[0] or {}
+            meta = result.get("meta", {})
+            close = meta.get("regularMarketPrice") or meta.get("previousClose")
+            previous_close = meta.get("chartPreviousClose") or meta.get("previousClose")
+            if close is None or previous_close in (None, 0):
+                raise ValueError("价格字段不完整")
+            close_value = float(close)
+            previous_value = float(previous_close)
+            indexes[label] = {
+                "close": close_value,
+                "change": round(close_value - previous_value, 4),
+                "change_pct": round((close_value / previous_value - 1) * 100, 2),
+                "provider": "yahoo-finance",
+            }
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{label}: 指数行情请求失败：{exc}")
+    return {"fetched_at": now(), "provider": "yahoo-finance", "quotes": {}, "indexes": indexes, "errors": errors}
+
+
+def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Persist the broad-market context used by the US morning report."""
+    portfolio_path = market_document(paths, "us", "portfolio")
+    portfolio = read_json(portfolio_path, {"market": "us", "positions": []})
+    snapshot = fetch_us_market_indexes()
+    portfolio["updated_at"] = now()
+    portfolio["last_quote_refresh"] = {
+        "fetched_at": snapshot["fetched_at"],
+        "provider": snapshot["provider"],
+        "indexes": snapshot["indexes"],
+        "errors": snapshot["errors"],
+    }
+    safe_time = datetime.now().astimezone().strftime("%H%M%S")
+    with WRITE_LOCK:
+        write_json(portfolio_path, portfolio)
+        write_json(paths["market_data"] / "us" / today() / f"indexes-{safe_time}.json", snapshot)
+    return snapshot, portfolio
+
+
+def create_prompt(record: dict[str, Any], context_file: Path) -> str:
+    labels = {"morning": "晨报", "close-review": "收盘复盘", "research": "单股深度研究"}
+    market_label = "A 股" if record["market"] == "a-share" else "美股"
+    target = record.get("target") or "真实持仓与观察池"
+    extra = record.get("notes") or "无额外说明。"
+    if record["market"] == "a-share" and record["analysis_type"] == "close-review":
+        return f"""这是一次网页工作台的 A 股真实持仓收盘复盘，不是通用摘要。
+
+必须先读取并严格遵循 `$a-share-portfolio-close-review`。不得以泛化复盘模板替代它。
+
+本次冻结输入快照：{context_file}
+额外关注：{extra}
+
+网页模式硬性规则：
+1. `market_data.positions` 是本次真实持仓数量、成本、收盘价与市值的唯一事实；`market_data.watchlist` 是唯一观察池事实；`market_data.last_quote_refresh` 是唯一指数、来源和时间事实。
+2. 不读取旧报告、`ai-berkshire` 文件或外部决策台账来覆盖、补造或改写快照。不要重新拉取行情；网页已在冻结前完成刷新。快照缺数据时必须如实写缺口。
+3. 不执行 `decision_journal`、不追加外部 CSV、不修改网页持仓或观察池。网页分析目录中的 `context.json` 与 `result.md` 已是不可覆盖档案。
+4. 账面浮盈亏只在成本有效时计算；没有逐标的前收时，不得把相对成本变化写成今日盈亏。观察池没有当日价格时，不得声称触发或未触发。
+5. 输出严格采用 Skill 的固定结构，且每项判断标为“事实 / 判断 / 待验证条件”。报告末尾的“工作流执行记录”要写明使用的 Skill 与冻结快照路径。
+
+仅供个人研究，不构成投资建议。"""
+    return f"""你是本机投资工作台的分析执行器。请使用当前已安装、最适合任务的投资研究 Skills；优先使用 portfolio-intelligence-hub，并按需要调用其子 Skills。
+
+任务：为 {market_label} 生成{labels.get(record['analysis_type'], '投资分析')}。
+目标：{target}
+额外关注：{extra}
+数据快照文件：{context_file}
+
+要求：
+1. 只把快照中的持仓、观察池及 `market_data.last_quote_refresh` 当作事实；后者包含已记录来源和时间的个股与指数行情。行情、新闻、公告请注明来源与时间，无法核实时明确缺口。
+2. 严格区分“事实 / 判断 / 待验证条件”，不编造价格、公告、仓位或收益。
+3. 输出适合保存到分析档案的 Markdown：执行摘要、逐标的要点、风险、下一步条件化纪律、数据局限。
+4. 不执行交易，不修改持仓或观察池文件；如建议动作，只表达为条件化研究结论。
+"""
+
+
+def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, Any]) -> None:
+    record_path = run_dir / "record.json"
+    result_path = run_dir / "result.md"
+    context_path = run_dir / "context.json"
+    record["status"] = "running"
+    record["started_at"] = now()
+    record["status_detail"] = "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
+    with WRITE_LOCK:
+        write_json(record_path, record)
+
+    executable = shutil.which("codex")
+    if not executable:
+        record.update({"status": "blocked", "completed_at": now(), "status_detail": "未找到 codex 命令；请安装并登录 Codex CLI 后重试。"})
+        with WRITE_LOCK:
+            write_json(record_path, record)
+        return
+
+    prompt = create_prompt(record, context_path)
+    command = [
+        executable,
+        "exec",
+        "--skip-git-repo-check",
+        "--cd",
+        str(paths["root"]),
+        "--output-last-message",
+        str(result_path),
+        prompt,
+    ]
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
+        if completed.returncode != 0:
+            raise RuntimeError((completed.stderr or completed.stdout or "Codex 未返回错误详情").strip()[-1600:])
+        if not result_path.exists():
+            result_path.write_text(completed.stdout or "Codex 未返回可保存的分析内容。", encoding="utf-8")
+        completed_detail = "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
+        record.update({"status": "completed", "completed_at": now(), "status_detail": completed_detail, "result_file": str(result_path.relative_to(paths["root"]))})
+    except subprocess.TimeoutExpired:
+        record.update({"status": "failed", "completed_at": now(), "status_detail": "Codex 分析在 15 分钟内未完成，可从记录详情重试。"})
+    except Exception as exc:  # noqa: BLE001
+        record.update({"status": "failed", "completed_at": now(), "status_detail": str(exc)})
+    with WRITE_LOCK:
+        write_json(record_path, record)
+
+
+class InvestmentHandler(SimpleHTTPRequestHandler):
+    server_version = "InvestmentOS/0.1"
+
+    @property
+    def paths(self) -> dict[str, Path]:
+        return self.server.paths  # type: ignore[attr-defined]
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        print(f"[{now()}] {fmt % args}")
+
+    def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def send_markdown(self, content: str, filename: str) -> None:
+        encoded = content.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        # Some embedded browsers block the text/markdown MIME type.  Plain text
+        # keeps the archived Markdown readable in a tab without downloading it.
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def send_report_page(self, content: str, record: dict[str, Any]) -> None:
+        title = f"{record.get('market', '')} {record.get('analysis_type', 'analysis')}"
+        page = f"""<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{escape(title)} · Investment OS</title><style>body{{margin:0;background:#f7f3ea;color:#10231f;font:15px/1.8 ui-monospace,SFMono-Regular,Menlo,monospace}}main{{max-width:980px;margin:0 auto;padding:38px 24px 80px}}a{{color:#e45d2f}}header{{border-bottom:1px solid #10231f;padding-bottom:18px;margin-bottom:24px;font:12px ui-monospace,monospace}}h1{{font:700 28px Georgia,serif;margin:7px 0 0}}pre{{white-space:pre-wrap;word-break:break-word;margin:0}}</style><main><header><a href=\"/\">← 返回工作台</a><h1>归档分析报告</h1></header><pre>{escape(content)}</pre></main></html>"""
+        encoded = page.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def send_html(self, page: str, sandbox: bool = False) -> None:
+        encoded = page.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        if sandbox:
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'self' data: https:; script-src 'none'; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def send_rendered_report(self, result_path: Path, record: dict[str, Any]) -> None:
+        content = result_path.read_text(encoding="utf-8", errors="replace")
+        if result_path.suffix.lower() in {".html", ".htm"}:
+            self.send_html(content, sandbox=True)
+            return
+        title = escape(f"{record.get('market', '')} {record.get('analysis_type', 'analysis')}")
+        article = render_markdown(content)
+        style = """body{margin:0;background:#f7f3ea;color:#10231f;font:16px/1.8 -apple-system,BlinkMacSystemFont,'Noto Serif SC',serif}main{max-width:980px;margin:0 auto;padding:38px 24px 80px}header{border-bottom:1px solid #10231f;padding-bottom:18px;margin-bottom:26px}header a,a{color:#d84f23;text-underline-offset:3px}header a{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}header h1{font:700 30px/1.25 Georgia,'Noto Serif SC',serif;margin:10px 0 0}.markdown-body h1,.markdown-body h2,.markdown-body h3{font-family:Georgia,'Noto Serif SC',serif;line-height:1.35;margin:1.8em 0 .65em}.markdown-body h1{font-size:30px;border-bottom:1px solid #d9d2c5;padding-bottom:.35em}.markdown-body h2{font-size:23px}.markdown-body h3{font-size:19px}.markdown-body p{margin:1em 0}.markdown-body ul,.markdown-body ol{padding-left:1.5em}.markdown-body li{margin:.32em 0}.markdown-body code{background:#e8e2d6;border-radius:3px;padding:.12em .32em;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}.markdown-body pre{background:#10231f;color:#eef1e9;padding:16px;overflow:auto}.markdown-body pre code{background:transparent;padding:0;color:inherit}.markdown-body blockquote{margin:1.2em 0;padding:.5em 1em;border-left:3px solid #e45d2f;background:#f0eadf;color:#4c5a53}.table-wrap{overflow:auto;margin:1.2em 0}table{border-collapse:collapse;min-width:640px;width:100%;font-size:14px}th,td{border:1px solid #d9d2c5;padding:8px 10px;text-align:left;vertical-align:top}th{background:#e9e3d8;font-weight:700}hr{border:0;border-top:1px solid #d9d2c5;margin:2em 0}"""
+        page = f"<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} · Investment OS</title><style>{style}</style><main><header><a href=\"/\">← 返回工作台</a><h1>归档分析报告</h1></header><article class=\"markdown-body\">{article}</article></main></html>"
+        self.send_html(page)
+
+    def read_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(data, dict):
+            raise ValueError("Request body must be an object")
+        return data
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        try:
+            if parsed.path == "/api/health":
+                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "time": now()})
+                return
+            if parsed.path == "/api/dashboard":
+                markets = {market: get_market_data(self.paths, market) for market in ("a-share", "us")}
+                self.send_json(
+                    {
+                        "workspace": str(self.paths["root"]),
+                        "markets": {
+                            market: {
+                                **portfolio_summary(data["positions"]),
+                                "watchlist_count": len(data["watchlist"]),
+                                "last_quote_refresh": data.get("last_quote_refresh"),
+                            }
+                            for market, data in markets.items()
+                        },
+                        "recent_analyses": list_analyses(self.paths)[:8],
+                        "codex_found": bool(shutil.which("codex")),
+                        "updated_at": now(),
+                    }
+                )
+                return
+            if parsed.path == "/api/market":
+                market = query.get("market", ["a-share"])[0]
+                self.send_json(get_market_data(self.paths, market))
+                return
+            if parsed.path == "/api/analyses":
+                self.send_json({"items": list_analyses(self.paths)})
+                return
+            if parsed.path.startswith("/reports/"):
+                analysis_id = parsed.path.rsplit("/", 1)[-1]
+                run_dir = analysis_path(self.paths, analysis_id)
+                result_path = resolve_report_file(run_dir)
+                if not result_path:
+                    self.send_json({"error": "该任务尚无可打开的分析文件"}, HTTPStatus.NOT_FOUND)
+                    return
+                self.send_rendered_report(result_path, read_json(run_dir / "record.json", {}))
+                return
+            if parsed.path.startswith("/api/analyses/") and parsed.path.endswith("/file"):
+                analysis_id = parsed.path.rsplit("/", 2)[-2]
+                run_dir = analysis_path(self.paths, analysis_id)
+                result_path = resolve_report_file(run_dir)
+                if not result_path:
+                    self.send_json({"error": "该任务尚无可打开的分析文件"}, HTTPStatus.NOT_FOUND)
+                    return
+                self.send_markdown(result_path.read_text(encoding="utf-8", errors="replace"), result_path.name)
+                return
+            if parsed.path.startswith("/api/analyses/"):
+                run_dir = analysis_path(self.paths, parsed.path.rsplit("/", 1)[-1])
+                if not run_dir:
+                    self.send_json({"error": "未找到分析记录"}, HTTPStatus.NOT_FOUND)
+                    return
+                result_path = resolve_report_file(run_dir)
+                is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
+                result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else "HTML 报告已生成，可点击“预览报告”查看当前内容。"
+                self.send_json({"record": read_json(run_dir / "record.json", {}), "result": result, "has_result": bool(result_path), "report_format": "html" if is_html else "markdown" if result_path else None})
+                return
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            body = self.read_body()
+            if self.path == "/api/market":
+                market = body.get("market")
+                positions = body.get("positions")
+                watchlist = body.get("watchlist")
+                if market not in {"a-share", "us"} or not isinstance(positions, list) or not isinstance(watchlist, list):
+                    raise ValueError("市场、持仓和观察池格式不正确")
+                with WRITE_LOCK:
+                    portfolio_path = market_document(self.paths, market, "portfolio")
+                    previous_portfolio = read_json(portfolio_path, {"market": market, "positions": []})
+                    quote_meta = {
+                        str(item.get("symbol", "")): {
+                            key: value for key, value in item.items() if key in {"quote_asof", "quote_provider"}
+                        }
+                        for item in previous_portfolio.get("positions", [])
+                    }
+                    normalized_positions = []
+                    for item in positions:
+                        position = {**quote_meta.get(str(item.get("symbol", "")), {}), **item}
+                        if str(position.get("quantity", "")).strip() and str(position.get("close", "")).strip():
+                            position["market_value"] = round(value_number(position.get("quantity")) * value_number(position.get("close")), 2)
+                        normalized_positions.append(position)
+                    portfolio_document = {"market": market, "updated_at": now(), "positions": normalized_positions}
+                    # Editing a name or quantity must not erase the latest market snapshot.
+                    if previous_portfolio.get("last_quote_refresh"):
+                        portfolio_document["last_quote_refresh"] = previous_portfolio["last_quote_refresh"]
+                    write_json(portfolio_path, portfolio_document)
+                    write_json(market_document(self.paths, market, "watchlist"), {"market": market, "updated_at": now(), "items": watchlist})
+                self.send_json({"ok": True, "updated_at": now()})
+                return
+            if self.path == "/api/market/refresh-quotes":
+                market = body.get("market", "a-share")
+                if market == "a-share":
+                    snapshot, portfolio = refresh_a_share_quotes(self.paths)
+                elif market == "us":
+                    snapshot, portfolio = refresh_us_market_indexes(self.paths)
+                else:
+                    raise ValueError("不支持的市场")
+                self.send_json({"ok": True, "snapshot": snapshot, "updated_positions": len(portfolio.get("positions", []))})
+                return
+            if self.path == "/api/analyze":
+                market = body.get("market", "a-share")
+                analysis_type = body.get("analysis_type", "morning")
+                if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
+                    raise ValueError("任务类型或市场不支持")
+                quote_refresh = None
+                if market == "a-share" and analysis_type == "close-review":
+                    quote_refresh, _ = refresh_a_share_quotes(self.paths)
+                if market == "us" and analysis_type == "morning":
+                    quote_refresh, _ = refresh_us_market_indexes(self.paths)
+                run_id = uuid.uuid4().hex[:12]
+                run_dir = self.paths["analyses"] / today() / run_id
+                run_dir.mkdir(parents=True, exist_ok=False)
+                record = {
+                    "id": run_id,
+                    "market": market,
+                    "analysis_type": analysis_type,
+                    "target": str(body.get("target", "")).strip(),
+                    "notes": str(body.get("notes", "")).strip(),
+                    "created_at": now(),
+                    "status": "queued",
+                    "status_detail": "正在冻结输入快照，等待本机 Codex 执行。",
+                }
+                context = {"schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record, "market_data": get_market_data(self.paths, market)}
+                with WRITE_LOCK:
+                    write_json(run_dir / "record.json", record)
+                    write_json(run_dir / "context.json", context)
+                threading.Thread(target=execute_analysis, args=(self.paths, run_dir, record), daemon=True).start()
+                self.send_json({"ok": True, "record": record, "quote_refresh": quote_refresh}, HTTPStatus.ACCEPTED)
+                return
+            self.send_json({"error": "未知接口"}, HTTPStatus.NOT_FOUND)
+        except (ValueError, json.JSONDecodeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except FileExistsError:
+            self.send_json({"error": "任务标识冲突，请重试"}, HTTPStatus.CONFLICT)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Start the local Investment OS web workspace")
+    parser.add_argument("--workspace", type=Path, default=Path.home() / "Documents" / "InvestmentOS")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8766)
+    args = parser.parse_args()
+    workspace = args.workspace.expanduser().resolve()
+    ensure_workspace(workspace)
+    server = ThreadingHTTPServer((args.host, args.port), lambda *handler_args, **kwargs: InvestmentHandler(*handler_args, directory=str(APP_ROOT), **kwargs))
+    server.paths = workspace_paths(workspace)  # type: ignore[attr-defined]
+    print(f"Investment OS is running at http://{args.host}:{args.port}")
+    print(f"Workspace: {workspace}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nInvestment OS stopped.")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
