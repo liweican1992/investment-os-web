@@ -86,7 +86,7 @@ function renderAnalysisRows(root, records, selectable) {
     const directFile = record.status === "completed" && !selectable;
     const tag = directFile ? "a" : "button";
     const fileAttributes = directFile ? `href="/reports/${encodeURIComponent(record.id)}"` : "";
-    return `<${tag} class="analysis-row ${state.selectedAnalysis === record.id ? "selected" : ""}" data-analysis-id="${escapeHtml(record.id)}" ${fileAttributes}><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(record.status_detail || "等待执行")}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></${tag}>`;
+    return `<${tag} class="analysis-row ${state.selectedAnalysis === record.id ? "selected" : ""}" data-analysis-id="${escapeHtml(record.id)}" ${fileAttributes}><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div class="analysis-copy"><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(record.status_detail || "等待执行")}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></${tag}>`;
   }).join("");
   root.querySelectorAll("[data-analysis-id]").forEach((button) => button.addEventListener("click", () => {
     if (selectable) showAnalysis(button.dataset.analysisId);
@@ -166,6 +166,23 @@ async function refreshMarketQuotes(market) {
 
 function refreshAQuotes() { return refreshMarketQuotes("a-share"); }
 
+function updateAnalysisForm() {
+  const type = $("#analysis-type").value;
+  const isResearch = type === "research";
+  document.querySelectorAll("[data-analysis-input]").forEach((node) => { node.hidden = !isResearch; });
+  $("#analysis-target").required = isResearch;
+  $("#analysis-target").disabled = !isResearch;
+  $("#analysis-notes").disabled = !isResearch;
+  const copy = isResearch
+    ? "填写目标标的与特别关注点后，系统会冻结该市场组合与观察池，再调用深度研究 Skills。"
+    : type === "close-review"
+      ? "确认后会刷新 A 股收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。"
+      : "晨报会直接使用当前真实持仓、观察池和已保存行情快照，无需填写额外内容。";
+  const label = isResearch ? "开始深度研究" : type === "close-review" ? "刷新行情并开始复盘" : "生成晨报";
+  $("#analysis-form-note").innerHTML = `<span>◎</span> ${copy}`;
+  $("#analysis-submit-label").textContent = label;
+}
+
 function closeModal() { $("#modal-root").innerHTML = ""; }
 
 function openModal(content) {
@@ -225,7 +242,9 @@ function showPreflight(payload, preflight) {
 async function startAnalysis(event) {
   event.preventDefault();
   try {
-    const payload = { market: $("#analysis-market").value, analysis_type: $("#analysis-type").value, target: $("#analysis-target").value.trim(), notes: $("#analysis-notes").value.trim() };
+    const analysisType = $("#analysis-type").value;
+    const isResearch = analysisType === "research";
+    const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "" };
     const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify(payload) });
     showPreflight(payload, preflight);
   } catch (error) { toast(error.message); }
@@ -252,6 +271,14 @@ function renderHistory() {
   const status = $("#history-status").value;
   const filtered = state.analyses.filter((record) => (market === "all" || record.market === market) && (status === "all" || record.status === status));
   renderAnalysisRows($("#history-analyses"), filtered, true);
+  if (!filtered.some((record) => record.id === state.selectedAnalysis)) {
+    state.selectedAnalysis = null;
+    if (filtered.length) {
+      showAnalysis(filtered[0].id);
+    } else {
+      $("#analysis-detail").innerHTML = `<p class="empty-state">当前筛选条件下没有分析记录。</p>`;
+    }
+  }
 }
 
 async function showAnalysis(id) {
@@ -281,10 +308,12 @@ $("#add-watch").addEventListener("click", () => { state.marketData.watchlist.pus
 $("#record-transaction").addEventListener("click", showTransactionModal);
 $("#save-market").addEventListener("click", saveMarket);
 $("#analysis-form").addEventListener("submit", startAnalysis);
+$("#analysis-type").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
 $("#refresh-all").addEventListener("click", refreshAQuotes);
 $("#history-market").addEventListener("change", renderHistory);
 $("#history-status").addEventListener("change", renderHistory);
-document.querySelectorAll("[data-quick]").forEach((button) => button.addEventListener("click", () => { const [market, type] = button.dataset.quick.split(":"); $("#analysis-market").value = market; $("#analysis-type").value = type; showView("studio"); }));
+document.querySelectorAll("[data-quick]").forEach((button) => button.addEventListener("click", () => { const [market, type] = button.dataset.quick.split(":"); $("#analysis-market").value = market; $("#analysis-type").value = type; updateAnalysisForm(); showView("studio"); }));
+updateAnalysisForm();
 loadAll();
 setInterval(() => { if (["studio", "history"].some((view) => $(`#view-${view}`).classList.contains("active"))) loadAll(); }, 10000);
