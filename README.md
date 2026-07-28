@@ -1,6 +1,6 @@
 # Investment OS Web
 
-当前版本：`0.1.0`
+当前版本：`0.2.0`
 
 本机优先的投资工作台。网页维护 A 股和美股的持仓/观察池；每一次手动分析都会冻结输入快照，再使用本机已登录的 Codex 调用现有投资研究 Skills。
 
@@ -23,7 +23,8 @@ InvestmentOS/
 ├── portfolios/                 # A 股 / 美股真实持仓与观察池
 ├── analyses/                   # 每次运行的输入快照、状态、Markdown 结果
 ├── market-data/                # 后续行情与公告原始快照
-├── journal/ reports/ backtests/
+├── journal/                    # 追加式交易流水：transactions.jsonl
+├── reports/ backtests/
 └── exports/ backups/ logs/
 ```
 
@@ -40,7 +41,7 @@ InvestmentOS/
 
 ## 当前范围
 
-- 已实现：网页编辑、文件优先工作区、A 股/美股观察池、手动分析队列、Codex CLI 执行、分析档案。
-- 下一步：交易流水、分析预检、历史 Markdown 预览；随后才进入结构化决策记录与规则回测。
+- 已实现：网页编辑、文件优先工作区、交易流水、A 股/美股观察池、分析预检、Codex CLI 执行与渲染后的分析档案。
+- 下一步：未保存状态与删除撤销、观察池条件命中/数据质量提示；随后进入结构化决策记录与规则回测。
 
 研究工具不执行交易，分析内容不构成投资建议。

@@ -18,6 +18,11 @@ const signedPercent = (value) => {
   return `${numeric > 0 ? "+" : ""}${numeric.toFixed(2)}%`;
 };
 const analysisTitle = (record) => record.target || `${marketLabel[record.market] || ""}${analysisLabel[record.analysis_type] || "分析"}`;
+const localDateTime = () => {
+  const date = new Date();
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 16);
+};
 
 async function api(path, options = {}) {
   const response = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
@@ -97,6 +102,14 @@ function watchCard(item, index) {
   return `<article class="watch-card" data-watch-index="${index}"><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button><h3><input data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><span><input data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></span></h3><label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
 }
 
+function transactionRow(item) {
+  const isBuy = item.side === "buy";
+  const direction = isBuy ? "买入" : "卖出";
+  const realized = Number(item.realized_pnl);
+  const realizedText = Number.isFinite(realized) ? `已实现 ${realized >= 0 ? "+" : ""}${number(realized)}` : "更新持仓成本";
+  return `<article class="transaction-row ${isBuy ? "buy" : "sell"}"><div class="transaction-side">${direction}</div><div><b>${escapeHtml(item.name || item.symbol || "未命名标的")}</b><span>${escapeHtml(item.symbol || "—")} · ${escapeHtml(item.traded_at || item.recorded_at || "—")}</span></div><div class="transaction-numbers"><b>${number(item.quantity)} × ${number(item.price)}</b><span>${escapeHtml(realizedText)}${item.note ? ` · ${escapeHtml(item.note)}` : ""}</span></div></article>`;
+}
+
 async function loadMarket() {
   try {
     state.marketData = await api(`/api/market?market=${encodeURIComponent(state.market)}`);
@@ -114,6 +127,8 @@ function renderMarketEditor() {
   $("#watch-help").textContent = `${marketLabel[state.market]}观察池只记录未持有但持续研究的标的；保存后会进入该市场的晨报和复盘。`;
   $("#position-editor").innerHTML = positions.length ? positions.map(positionRow).join("") : `<tr><td colspan="7">尚无持仓。点击“新增持仓”开始维护。</td></tr>`;
   $("#watch-editor").innerHTML = watchlist.length ? watchlist.map(watchCard).join("") : `<article class="watch-card"><h3>观察池为空</h3><p>添加你想持续跟踪、但尚未持有的标的及其条件。</p></article>`;
+  const trades = state.marketData?.recent_transactions || [];
+  $("#transaction-feed").innerHTML = trades.length ? trades.map(transactionRow).join("") : `<div class="transaction-empty">尚无交易流水。记录第一笔买卖后，系统会自动同步真实持仓数量与成本。</div>`;
   document.querySelectorAll("[data-remove-position]").forEach((button) => button.addEventListener("click", () => { state.marketData.positions.splice(Number(button.dataset.removePosition), 1); renderMarketEditor(); }));
   document.querySelectorAll("[data-remove-watch]").forEach((button) => button.addEventListener("click", () => { state.marketData.watchlist.splice(Number(button.dataset.removeWatch), 1); renderMarketEditor(); }));
 }
@@ -151,11 +166,77 @@ async function refreshMarketQuotes(market) {
 
 function refreshAQuotes() { return refreshMarketQuotes("a-share"); }
 
+function closeModal() { $("#modal-root").innerHTML = ""; }
+
+function openModal(content) {
+  $("#modal-root").innerHTML = `<div class="modal-backdrop" data-close-modal><section class="modal-card" role="dialog" aria-modal="true">${content}</section></div>`;
+  $("[data-close-modal]").addEventListener("click", (event) => { if (event.target.dataset.closeModal !== undefined) closeModal(); });
+  $("[data-modal-cancel]")?.addEventListener("click", closeModal);
+}
+
+function showTransactionModal() {
+  const existing = state.marketData?.positions || [];
+  const options = existing.map((position) => `<option value="${escapeHtml(position.symbol || "")}" data-name="${escapeHtml(position.name || "")}">${escapeHtml(position.symbol || "")} · ${escapeHtml(position.name || "")}</option>`).join("");
+  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing"><option value="">手动填写新标的</option>${options}</select></label><label>代码<input name="symbol" required placeholder="例如：601398 / AAPL" /></label><label>名称<input name="name" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="0.000001" step="any" required /></label><label>成交价<input name="price" type="number" min="0.000001" step="any" required /></label><label>手续费<input name="fees" type="number" min="0" step="any" value="0" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${localDateTime()}" /></label><label class="full">备注<input name="note" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
+  $("#transaction-existing").addEventListener("change", (event) => {
+    const option = event.target.selectedOptions[0];
+    if (!option?.value) return;
+    const form = $("#transaction-form");
+    form.elements.symbol.value = option.value;
+    form.elements.name.value = option.dataset.name || "";
+  });
+  $("#transaction-form").addEventListener("submit", submitTransaction);
+}
+
+async function submitTransaction(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const payload = Object.fromEntries(new FormData(form));
+  payload.market = state.market;
+  const submit = form.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  try {
+    const result = await api("/api/transactions", { method: "POST", body: JSON.stringify(payload) });
+    closeModal();
+    toast(`${result.trade.side === "buy" ? "买入" : "卖出"}已记入本机交易流水，真实持仓已同步`);
+    await loadAll();
+    await loadMarket();
+  } catch (error) {
+    toast(error.message);
+    submit.disabled = false;
+  }
+}
+
+function preflightFacts(preflight) {
+  const quote = preflight.quote_refresh;
+  const refreshText = preflight.refresh_before_freeze
+    ? "确认后会先刷新行情，再冻结快照"
+    : quote ? `将冻结最近行情：${escapeHtml(quote.provider || "—")} · ${escapeHtml(quote.fetched_at || "—")}` : "将冻结当前组合；尚无已保存的行情快照";
+  const notices = [...preflight.errors.map((text) => `<li class="error">${escapeHtml(text)}</li>`), ...preflight.warnings.map((text) => `<li class="warning">${escapeHtml(text)}</li>`)].join("");
+  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
+}
+
+function showPreflight(payload, preflight) {
+  const blocked = !preflight.can_start;
+  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p></div>${preflightFacts(preflight)}<p class="modal-footnote">确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button><button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
+  $("#confirm-analysis")?.addEventListener("click", () => runAnalysis(payload));
+}
+
 async function startAnalysis(event) {
   event.preventDefault();
   try {
     const payload = { market: $("#analysis-market").value, analysis_type: $("#analysis-type").value, target: $("#analysis-target").value.trim(), notes: $("#analysis-notes").value.trim() };
+    const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify(payload) });
+    showPreflight(payload, preflight);
+  } catch (error) { toast(error.message); }
+}
+
+async function runAnalysis(payload) {
+  const confirm = $("#confirm-analysis");
+  if (confirm) { confirm.disabled = true; confirm.textContent = "正在冻结快照…"; }
+  try {
     const result = await api("/api/analyze", { method: "POST", body: JSON.stringify(payload) });
+    closeModal();
     state.analyses.unshift(result.record);
     const indexCount = Object.keys(result.quote_refresh?.indexes || {}).length;
     toast(result.quote_refresh ? `已刷新 ${indexCount} 个大盘指数并冻结快照，任务已交给本机 Codex` : "已冻结快照，任务已交给本机 Codex");
@@ -180,7 +261,8 @@ async function showAnalysis(id) {
     const record = data.record;
     const openFile = data.has_result ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">${record.status === "completed" ? "打开归档报告" : "预览已生成报告"} ↗</a>` : "";
     const liveNote = record.status === "running" ? "分析仍在进行中；以下为当前可用内容。" : "";
-    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div><p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
+    const content = data.has_result ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告预览" src="/reports/${encodeURIComponent(record.id)}"></iframe>` : `<p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
+    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${content}`;
     renderHistory();
   } catch (error) { toast(error.message); }
 }
@@ -196,6 +278,7 @@ document.querySelectorAll("[data-view]").forEach((button) => button.addEventList
 document.querySelectorAll(".market-tab").forEach((button) => button.addEventListener("click", () => { state.market = button.dataset.market; document.querySelectorAll(".market-tab").forEach((node) => node.classList.toggle("active", node === button)); loadMarket(); }));
 $("#add-position").addEventListener("click", () => { state.marketData.positions.push({ symbol: "", name: "", quantity: "", cost: "", close: "", market_value: "" }); renderMarketEditor(); });
 $("#add-watch").addEventListener("click", () => { state.marketData.watchlist.push({ symbol: "", name: "未命名标的", thesis: "", entry_condition: "", pause_condition: "", status: "watch" }); renderMarketEditor(); });
+$("#record-transaction").addEventListener("click", showTransactionModal);
 $("#save-market").addEventListener("click", saveMarket);
 $("#analysis-form").addEventListener("submit", startAnalysis);
 $("#poll-runs").addEventListener("click", loadAll);

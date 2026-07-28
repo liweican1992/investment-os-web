@@ -147,7 +147,42 @@ def market_document(paths: dict[str, Path], market: str, kind: str) -> Path:
 def get_market_data(paths: dict[str, Path], market: str) -> dict[str, Any]:
     portfolio = read_json(market_document(paths, market, "portfolio"), {"market": market, "positions": []})
     watchlist = read_json(market_document(paths, market, "watchlist"), {"market": market, "items": []})
-    return {"market": market, "positions": portfolio.get("positions", []), "watchlist": watchlist.get("items", []), "last_quote_refresh": portfolio.get("last_quote_refresh")}
+    return {
+        "market": market,
+        "positions": portfolio.get("positions", []),
+        "watchlist": watchlist.get("items", []),
+        "last_quote_refresh": portfolio.get("last_quote_refresh"),
+        "recent_transactions": list_transactions(paths, market, limit=8),
+    }
+
+
+def transactions_file(paths: dict[str, Path]) -> Path:
+    return paths["journal"] / "transactions.jsonl"
+
+
+def list_transactions(paths: dict[str, Path], market: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    """Read the append-only trading journal, tolerating an interrupted last line."""
+    records: list[dict[str, Any]] = []
+    try:
+        lines = transactions_file(paths).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return records
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict) and (market is None or item.get("market") == market):
+            records.append(item)
+    records.sort(key=lambda item: (str(item.get("traded_at", "")), str(item.get("recorded_at", ""))), reverse=True)
+    return records[:limit]
+
+
+def append_transaction(paths: dict[str, Path], record: dict[str, Any]) -> None:
+    journal = transactions_file(paths)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    with journal.open("a", encoding="utf-8") as output:
+        output.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
@@ -157,6 +192,50 @@ def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
         if isinstance(record, dict):
             records.append(record)
     return sorted(records, key=lambda item: item.get("created_at", ""), reverse=True)
+
+
+def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "") -> dict[str, Any]:
+    """Describe exactly what the next analysis will freeze without writing anything."""
+    if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
+        raise ValueError("任务类型或市场不支持")
+    target = target.strip()
+    data = get_market_data(paths, market)
+    refresh_before_freeze = (market == "a-share" and analysis_type == "close-review") or (market == "us" and analysis_type == "morning")
+    warnings: list[str] = []
+    errors: list[str] = []
+    if analysis_type == "research" and not target:
+        errors.append("单股深度研究需要填写目标标的。")
+    if not data["positions"] and not data["watchlist"]:
+        warnings.append("当前市场没有持仓或观察池；报告将只包含你填写的目标和备注。")
+    if not data.get("last_quote_refresh") and not refresh_before_freeze:
+        warnings.append("尚未保存市场行情快照；建议先在首页刷新盘面，再生成本次分析。")
+    duplicate = next(
+        (
+            record
+            for record in list_analyses(paths)
+            if record.get("market") == market
+            and record.get("analysis_type") == analysis_type
+            and str(record.get("target", "")).strip() == target
+            and record.get("status") in {"queued", "running"}
+        ),
+        None,
+    )
+    if duplicate:
+        errors.append(f"已有相同任务正在{ '排队' if duplicate.get('status') == 'queued' else '运行' }（{duplicate.get('id')}）。")
+    return {
+        "can_start": not errors,
+        "market": market,
+        "analysis_type": analysis_type,
+        "target": target,
+        "positions_count": len(data["positions"]),
+        "watchlist_count": len(data["watchlist"]),
+        "quote_refresh": data.get("last_quote_refresh"),
+        "refresh_before_freeze": refresh_before_freeze,
+        "duplicate": duplicate,
+        "warnings": warnings,
+        "errors": errors,
+        "codex_found": bool(shutil.which("codex")),
+    }
 
 
 def analysis_path(paths: dict[str, Path], analysis_id: str) -> Path | None:
@@ -526,7 +605,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
 
 
 class InvestmentHandler(SimpleHTTPRequestHandler):
-    server_version = "InvestmentOS/0.1"
+    server_version = "InvestmentOS/0.2"
 
     @property
     def paths(self) -> dict[str, Path]:
@@ -705,11 +784,99 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("不支持的市场")
                 self.send_json({"ok": True, "snapshot": snapshot, "updated_positions": len(portfolio.get("positions", []))})
                 return
+            if self.path == "/api/transactions":
+                market = str(body.get("market", ""))
+                side = str(body.get("side", "")).lower()
+                symbol = str(body.get("symbol", "")).strip().upper()
+                name = str(body.get("name", "")).strip()
+                quantity = value_number(body.get("quantity"))
+                price = value_number(body.get("price"))
+                fees = value_number(body.get("fees"))
+                traded_at = str(body.get("traded_at", "")).strip() or now()
+                note = str(body.get("note", "")).strip()
+                if market not in {"a-share", "us"} or side not in {"buy", "sell"}:
+                    raise ValueError("市场或交易方向不正确")
+                if not symbol or quantity <= 0 or price <= 0 or fees < 0:
+                    raise ValueError("请填写代码、正数数量、成交价，以及非负手续费")
+                with WRITE_LOCK:
+                    portfolio_path = market_document(self.paths, market, "portfolio")
+                    portfolio = read_json(portfolio_path, {"market": market, "positions": []})
+                    positions = portfolio.get("positions", [])
+                    position_index = next((index for index, item in enumerate(positions) if str(item.get("symbol", "")).strip().upper() == symbol), None)
+                    existing = dict(positions[position_index]) if position_index is not None else None
+                    before_quantity = value_number(existing.get("quantity")) if existing else 0.0
+                    before_cost = value_number(existing.get("cost")) if existing else 0.0
+                    if side == "sell" and (not existing or quantity > before_quantity + 1e-9):
+                        raise ValueError("卖出数量超过当前真实持仓，请先核对组合或记录正确的买入流水")
+                    if side == "buy":
+                        after_quantity = before_quantity + quantity
+                        after_cost = ((before_quantity * before_cost) + (quantity * price) + fees) / after_quantity
+                        updated = existing or {"symbol": symbol, "name": name}
+                        updated["symbol"] = symbol
+                        updated["name"] = name or updated.get("name", symbol)
+                        updated["quantity"] = round(after_quantity, 6)
+                        updated["cost"] = round(after_cost, 6)
+                        if not str(updated.get("close", "")).strip():
+                            updated["close"] = round(price, 6)
+                        updated["market_value"] = round(value_number(updated.get("close")) * after_quantity, 2)
+                        if position_index is None:
+                            positions.append(updated)
+                        else:
+                            positions[position_index] = updated
+                        realized_pnl = None
+                    else:
+                        after_quantity = before_quantity - quantity
+                        after_cost = before_cost
+                        realized_pnl = round((price - before_cost) * quantity - fees, 2)
+                        if after_quantity <= 1e-9:
+                            positions.pop(position_index)
+                            updated = None
+                            after_quantity = 0.0
+                        else:
+                            updated = existing
+                            updated["quantity"] = round(after_quantity, 6)
+                            updated["market_value"] = round(value_number(updated.get("close")) * after_quantity, 2)
+                            positions[position_index] = updated
+                    portfolio["market"] = market
+                    portfolio["updated_at"] = now()
+                    portfolio["positions"] = positions
+                    trade = {
+                        "id": f"trade-{uuid.uuid4().hex[:12]}",
+                        "market": market,
+                        "side": side,
+                        "symbol": symbol,
+                        "name": name or (existing or {}).get("name", symbol),
+                        "quantity": quantity,
+                        "price": price,
+                        "fees": fees,
+                        "traded_at": traded_at,
+                        "recorded_at": now(),
+                        "note": note,
+                        "before_quantity": before_quantity,
+                        "after_quantity": after_quantity,
+                        "cost_after": round(after_cost, 6) if after_quantity else None,
+                        "realized_pnl": realized_pnl,
+                    }
+                    write_json(portfolio_path, portfolio)
+                    append_transaction(self.paths, trade)
+                self.send_json({"ok": True, "trade": trade, "position": updated})
+                return
+            if self.path == "/api/analysis-preflight":
+                preflight = analysis_preflight(
+                    self.paths,
+                    str(body.get("market", "a-share")),
+                    str(body.get("analysis_type", "morning")),
+                    str(body.get("target", "")),
+                )
+                self.send_json(preflight)
+                return
             if self.path == "/api/analyze":
                 market = body.get("market", "a-share")
                 analysis_type = body.get("analysis_type", "morning")
-                if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
-                    raise ValueError("任务类型或市场不支持")
+                target = str(body.get("target", "")).strip()
+                preflight = analysis_preflight(self.paths, market, analysis_type, target)
+                if not preflight["can_start"]:
+                    raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
                 if market == "a-share" and analysis_type == "close-review":
                     quote_refresh, _ = refresh_a_share_quotes(self.paths)
@@ -722,7 +889,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "id": run_id,
                     "market": market,
                     "analysis_type": analysis_type,
-                    "target": str(body.get("target", "")).strip(),
+                    "target": target,
                     "notes": str(body.get("notes", "")).strip(),
                     "created_at": now(),
                     "status": "queued",

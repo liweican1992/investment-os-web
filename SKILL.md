@@ -27,11 +27,12 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 
 - Skill 目录只保存程序；用户的数据只保存在选定工作区。
 - `portfolios/*.yaml` 与 `portfolios/watchlists/*.yaml` 是组合事实来源；网页修改后以原子写入保存。
+- 日常买卖通过网页“记录买卖”追加到 `journal/transactions.jsonl`，再自动更新对应的当前持仓；不要用编辑表格替代交易流水。
 - 每次分析在 `analyses/YYYY-MM-DD/<run-id>/` 下保存 `context.json`、`record.json`、`result.md`，后续任务不得覆盖其输入快照。
 - 这些 `.yaml` 文件采用 JSON 语法，兼容 YAML 1.2，因此不要求安装额外 Python 依赖。
 
 ## 分析运行
 
-网页任务运行本机已登录的 `codex exec`。A 股“收盘复盘”固定路由到已安装的 `$a-share-portfolio-close-review`：以本次 `context.json` 的持仓、观察池与行情为唯一事实，不读取旧报告覆盖快照，不自动写入外部决策台账。其他任务优先调用 `$portfolio-intelligence-hub` 和相关研究 Skills。没有 `codex` 命令时，任务会保留为待处理，不伪造结果。
+网页任务先展示预检确认，再运行本机已登录的 `codex exec`。A 股“收盘复盘”固定路由到已安装的 `$a-share-portfolio-close-review`：以本次 `context.json` 的持仓、观察池与行情为唯一事实，不读取旧报告覆盖快照，不自动写入外部决策台账。其他任务优先调用 `$portfolio-intelligence-hub` 和相关研究 Skills。没有 `codex` 命令时，任务会保留为待处理，不伪造结果。
 
 不执行交易，不在未获用户同意时将工作区暴露到局域网或公网，不将密钥写入工作区。
