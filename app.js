@@ -206,15 +206,17 @@ function collectMarketEditor() {
   return { positions, watchlist };
 }
 
-async function saveMarket() {
+async function saveMarket(successMessage = "组合与观察池已写入本机工作区") {
   try {
     const data = collectMarketEditor();
     await api("/api/market", { method: "POST", body: JSON.stringify({ market: state.market, ...data }) });
     state.marketData = { market: state.market, ...data };
-    toast("组合与观察池已写入本机工作区");
+    toast(successMessage);
     await loadAll();
     await loadMarket();
+    return true;
   } catch (error) { toast(error.message); }
+  return false;
 }
 
 async function refreshMarketQuotes(market) {
@@ -277,7 +279,7 @@ function instrumentSearchCopy(market, mode) {
   const source = market === "a-share"
     ? "按股票名称、拼音或六码代码搜索。结果来自东方财富公开证券目录。"
     : "按公司名称或代码搜索。结果来自 Yahoo Finance。";
-  return `${source}${mode === "research" ? " 选中后会填入本次深度研究，不会修改组合或观察池。" : " 选中后仅加入当前观察池编辑区。"}`;
+  return `${source}${mode === "research" ? " 选中后会填入本次深度研究，不会修改组合或观察池。" : " 选中后会立即加入并保存至当前观察池。"}`;
 }
 
 function isExistingInstrument(symbol) {
@@ -287,14 +289,14 @@ function isExistingInstrument(symbol) {
   return { inWatchlist, inPositions };
 }
 
-function addWatchInstrument(item) {
+async function addWatchInstrument(item) {
   const existing = isExistingInstrument(item.symbol);
   if (existing.inPositions) { toast(`${item.symbol} 已在真实持仓中，不能重复加入观察池`); return; }
   if (existing.inWatchlist) { toast(`${item.symbol} 已在当前观察池中`); return; }
   state.marketData.watchlist.push({ symbol: item.symbol, name: item.name, thesis: "", entry_condition: "", pause_condition: "", status: "watch" });
   closeModal();
   renderMarketEditor();
-  toast(`${item.name} 已加入编辑区，点击“保存变更”后写入本机工作区`);
+  await saveMarket(`${item.name} 已加入并保存至${marketLabel[state.market]}观察池`);
 }
 
 function selectResearchInstrument(item) {
@@ -303,9 +305,9 @@ function selectResearchInstrument(item) {
   toast(`已选择 ${item.name}（${item.symbol}）作为研究标的`);
 }
 
-function selectInstrument(mode, item) {
+async function selectInstrument(mode, item) {
   if (mode === "research") selectResearchInstrument(item);
-  else addWatchInstrument(item);
+  else await addWatchInstrument(item);
 }
 
 function renderInstrumentResults(results, provider, mode) {
@@ -316,7 +318,7 @@ function renderInstrumentResults(results, provider, mode) {
   }
   const action = mode === "research" ? "选择为研究标的" : "选择一个标的加入观察池";
   target.innerHTML = `<p class="instrument-search-source">${escapeHtml(provider)} · ${action}</p>${results.map((item) => `<button type="button" class="instrument-result" data-instrument-symbol="${escapeHtml(item.symbol)}" data-instrument-name="${escapeHtml(item.name)}"><span><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.exchange || "—")}</small></span><code>${escapeHtml(item.symbol)}</code><i>${mode === "research" ? "→" : "+"}</i></button>`).join("")}`;
-  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => selectInstrument(mode, { symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName })));
+  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => { void selectInstrument(mode, { symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName }); }));
 }
 
 async function submitInstrumentSearch(event) {
