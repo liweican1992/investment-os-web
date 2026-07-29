@@ -1309,6 +1309,9 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         execution.update({"completed_at": now(), "duration_seconds": round(time.monotonic() - started, 2)})
         error_summary = classify_execution_error(str(record.get("status_detail", "")), str(execution.get("status", "")))
         record["error_summary"] = error_summary
+        context = read_json(context_path, {})
+        research_data = context.get("research_data") if isinstance(context, dict) else {}
+        research_sources = research_data.get("sources", {}) if isinstance(research_data, dict) else {}
         result_meta = {
             "schema": "investment-os/result-meta-v1",
             "run_id": record.get("id"),
@@ -1317,7 +1320,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             "primary_skill": RESEARCH_MODES.get(str(record.get("research_mode", "deep")), RESEARCH_MODES["deep"])["primary_skill"],
             "execution_profile": record.get("execution_profile", execution_profile()),
             "research_bundle_id": record.get("research_bundle_id", ""),
-            "research_sources": read_json(context_path, {}).get("research_data", {}).get("sources", {}),
+            "research_sources": research_sources,
             "error_summary": error_summary,
             "result_file": record.get("result_file"),
             "created_at": now(),
