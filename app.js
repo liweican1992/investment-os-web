@@ -236,7 +236,7 @@ function saveMarket({ successMessage = "已自动保存到本机工作区", sile
   return pending;
 }
 
-async function refreshMarketQuotes(market) {
+async function refreshMarketQuotes(market, { reload = true, notify = true } = {}) {
   const controls = [...document.querySelectorAll(`[data-refresh-market="${market}"]`)];
   controls.forEach((button) => { button.disabled = true; if (button.classList.contains("snapshot-refresh")) button.innerHTML = "正在刷新 <b>↻</b>"; });
   try {
@@ -244,14 +244,37 @@ async function refreshMarketQuotes(market) {
     const indexCount = Object.keys(result.snapshot?.indexes || {}).length;
     const failures = result.snapshot?.errors?.length || 0;
     const instruments = Number(result.quoted_instruments || 0);
-    toast(`${marketLabel[market]}行情已刷新：${indexCount} 个指数，${instruments} 个持仓/观察标的${failures ? `，${failures} 项待复核` : ""}`);
-    await loadAll();
-    if (state.market === market) await loadMarket();
-  } catch (error) { toast(`行情刷新失败：${error.message}`); }
+    if (notify) toast(`${marketLabel[market]}行情已刷新：${indexCount} 个指数，${instruments} 个持仓/观察标的${failures ? `，${failures} 项待复核` : ""}`);
+    if (reload) {
+      await loadAll();
+      if (state.market === market) await loadMarket();
+    }
+    return { market, result };
+  } catch (error) {
+    if (notify) toast(`${marketLabel[market]}行情刷新失败：${error.message}`);
+    return { market, error };
+  }
   finally { controls.forEach((button) => { button.disabled = false; }); }
 }
 
-function refreshAQuotes() { return refreshMarketQuotes("a-share"); }
+async function refreshAllMarketQuotes() {
+  const button = $("#refresh-all");
+  button.disabled = true;
+  button.textContent = "…";
+  try {
+    const outcomes = await Promise.all(["a-share", "us"].map((market) => refreshMarketQuotes(market, { reload: false, notify: false })));
+    const refreshed = outcomes.filter((item) => item?.result);
+    const failed = outcomes.filter((item) => item?.error);
+    await loadAll();
+    if ($("#view-portfolio").classList.contains("active")) await loadMarket();
+    toast(failed.length
+      ? `已刷新 ${refreshed.map((item) => marketLabel[item.market]).join("、") || "部分市场"}；${failed.map((item) => marketLabel[item.market]).join("、")}待重试`
+      : "A 股和美股行情已刷新");
+  } finally {
+    button.disabled = false;
+    button.textContent = "↻";
+  }
+}
 
 function updateAnalysisForm() {
   const type = $("#analysis-type").value;
@@ -567,7 +590,7 @@ $("#analysis-type").addEventListener("change", updateAnalysisForm);
 $("#analysis-market").addEventListener("change", updateAnalysisForm);
 $("#research-mode").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
-$("#refresh-all").addEventListener("click", refreshAQuotes);
+$("#refresh-all").addEventListener("click", refreshAllMarketQuotes);
 $("#history-market").addEventListener("change", renderHistory);
 $("#history-status").addEventListener("change", renderHistory);
 document.querySelectorAll("[data-quick]").forEach((button) => button.addEventListener("click", () => { const [market, type] = button.dataset.quick.split(":"); $("#analysis-market").value = market; $("#analysis-type").value = type; updateAnalysisForm(); showView("studio"); }));
