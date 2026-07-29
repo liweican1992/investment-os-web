@@ -8,6 +8,7 @@ const state = { dashboard: null, health: null, market: "a-share", marketData: nu
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
 const statusLabel = { queued: "排队中", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理", cancelled: "已取消" };
+let marketSaveQueue = Promise.resolve();
 const researchModes = {
   deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: { "a-share": "例如：600350 / 山东高速", us: "例如：NVDA / 英伟达" }, searchable: true },
   "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：AAPL / Apple" }, searchable: true },
@@ -191,13 +192,22 @@ function renderMarketEditor() {
   document.querySelectorAll("[data-money-heading]").forEach((heading) => { heading.textContent = `${heading.dataset.moneyHeading === "market_value" ? "市值" : heading.dataset.moneyHeading === "close" ? "最新价" : "成本"}（${currencyLabel}）`; });
   $("#market-updated").textContent = refresh ? `${marketLabel[state.market]} · 行情：${refresh.provider} · ${refresh.fetched_at} · ${Object.keys(refresh.indexes || {}).length} 个指数` : `${marketLabel[state.market]} · 仅保存到本机文件工作区`;
   $("#watch-heading").textContent = `${marketLabel[state.market]}观察池与条件`;
-  $("#watch-help").textContent = `${marketLabel[state.market]}观察池只记录未持有但持续研究的标的；保存后会进入该市场的晨报和复盘。`;
+  $("#watch-help").textContent = `${marketLabel[state.market]}观察池只记录未持有但持续研究的标的；变更会自动保存并进入该市场的晨报和复盘。`;
   $("#position-editor").innerHTML = positions.length ? positions.map(positionRow).join("") : `<tr><td colspan="7">尚无持仓。点击“新增持仓”开始维护。</td></tr>`;
   $("#watch-editor").innerHTML = watchlist.length ? watchlist.map(watchCard).join("") : `<article class="watch-card"><h3>观察池为空</h3><p>添加你想持续跟踪、但尚未持有的标的及其条件。</p></article>`;
   const trades = state.marketData?.recent_transactions || [];
   $("#transaction-feed").innerHTML = trades.length ? trades.map(transactionRow).join("") : `<div class="transaction-empty">尚无交易流水。记录第一笔买卖后，系统会自动同步真实持仓数量与成本。</div>`;
-  document.querySelectorAll("[data-remove-position]").forEach((button) => button.addEventListener("click", () => { state.marketData.positions.splice(Number(button.dataset.removePosition), 1); renderMarketEditor(); }));
-  document.querySelectorAll("[data-remove-watch]").forEach((button) => button.addEventListener("click", () => { state.marketData.watchlist.splice(Number(button.dataset.removeWatch), 1); renderMarketEditor(); }));
+  document.querySelectorAll("[data-remove-position]").forEach((button) => button.addEventListener("click", () => {
+    const removed = state.marketData.positions.splice(Number(button.dataset.removePosition), 1)[0];
+    renderMarketEditor();
+    void saveMarket({ successMessage: `${removed?.name || removed?.symbol || "持仓"} 已从真实持仓删除` });
+  }));
+  document.querySelectorAll("[data-remove-watch]").forEach((button) => button.addEventListener("click", () => {
+    const removed = state.marketData.watchlist.splice(Number(button.dataset.removeWatch), 1)[0];
+    renderMarketEditor();
+    void saveMarket({ successMessage: `${removed?.name || removed?.symbol || "标的"} 已从观察池删除` });
+  }));
+  document.querySelectorAll("#position-editor [data-field], #watch-editor [data-watch-field]").forEach((field) => field.addEventListener("change", () => { void saveMarket({ silent: true, refresh: false }); }));
 }
 
 function collectMarketEditor() {
@@ -206,17 +216,24 @@ function collectMarketEditor() {
   return { positions, watchlist };
 }
 
-async function saveMarket(successMessage = "组合与观察池已写入本机工作区") {
-  try {
-    const data = collectMarketEditor();
-    await api("/api/market", { method: "POST", body: JSON.stringify({ market: state.market, ...data }) });
-    state.marketData = { market: state.market, ...data };
-    toast(successMessage);
-    await loadAll();
-    await loadMarket();
-    return true;
-  } catch (error) { toast(error.message); }
-  return false;
+function saveMarket({ successMessage = "已自动保存到本机工作区", silent = false, refresh = true } = {}) {
+  const market = state.market;
+  const data = collectMarketEditor();
+  const save = async () => {
+    try {
+      await api("/api/market", { method: "POST", body: JSON.stringify({ market, ...data }) });
+      if (state.market === market) state.marketData = { market, ...data };
+      if (!silent) toast(successMessage);
+      if (refresh) {
+        await loadAll();
+        if (state.market === market) await loadMarket();
+      }
+      return true;
+    } catch (error) { toast(error.message); return false; }
+  };
+  const pending = marketSaveQueue.catch(() => undefined).then(save);
+  marketSaveQueue = pending.catch(() => undefined);
+  return pending;
 }
 
 async function refreshMarketQuotes(market) {
@@ -296,7 +313,7 @@ async function addWatchInstrument(item) {
   state.marketData.watchlist.push({ symbol: item.symbol, name: item.name, thesis: "", entry_condition: "", pause_condition: "", status: "watch" });
   closeModal();
   renderMarketEditor();
-  await saveMarket(`${item.name} 已加入并保存至${marketLabel[state.market]}观察池`);
+  await saveMarket({ successMessage: `${item.name} 已加入并保存至${marketLabel[state.market]}观察池` });
 }
 
 function selectResearchInstrument(item) {
@@ -574,10 +591,9 @@ async function loadAll() {
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
 document.querySelectorAll(".market-tab").forEach((button) => button.addEventListener("click", () => { state.market = button.dataset.market; document.querySelectorAll(".market-tab").forEach((node) => node.classList.toggle("active", node === button)); loadMarket(); }));
-$("#add-position").addEventListener("click", () => { state.marketData.positions.push({ symbol: "", name: "", quantity: "", cost: "", close: "", market_value: "" }); renderMarketEditor(); });
+$("#add-position").addEventListener("click", () => { state.marketData.positions.push({ symbol: "", name: "", quantity: "", cost: "", close: "", market_value: "" }); renderMarketEditor(); toast("填写持仓字段并离开输入框后会自动保存"); });
 $("#add-watch").addEventListener("click", showInstrumentSearchModal);
 $("#record-transaction").addEventListener("click", showTransactionModal);
-$("#save-market").addEventListener("click", saveMarket);
 $("#analysis-form").addEventListener("submit", startAnalysis);
 $("#search-analysis-target").addEventListener("click", () => showInstrumentSearchModal({ mode: "research", market: $("#analysis-market").value }));
 $("#analysis-type").addEventListener("change", updateAnalysisForm);
