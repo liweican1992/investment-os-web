@@ -204,10 +204,11 @@ function openModal(content) {
   $("[data-modal-cancel]")?.addEventListener("click", closeModal);
 }
 
-function instrumentSearchCopy(market) {
-  return market === "a-share"
-    ? "按股票名称、拼音或六码代码搜索。结果来自东方财富公开证券目录；选中后仅加入当前编辑区。"
-    : "按公司名称或代码搜索。结果来自 Yahoo Finance；选中后仅加入当前编辑区。";
+function instrumentSearchCopy(market, mode) {
+  const source = market === "a-share"
+    ? "按股票名称、拼音或六码代码搜索。结果来自东方财富公开证券目录。"
+    : "按公司名称或代码搜索。结果来自 Yahoo Finance。";
+  return `${source}${mode === "research" ? " 选中后会填入本次深度研究，不会修改组合或观察池。" : " 选中后仅加入当前观察池编辑区。"}`;
 }
 
 function isExistingInstrument(symbol) {
@@ -227,14 +228,26 @@ function addWatchInstrument(item) {
   toast(`${item.name} 已加入编辑区，点击“保存变更”后写入本机工作区`);
 }
 
-function renderInstrumentResults(results, provider) {
+function selectResearchInstrument(item) {
+  $("#analysis-target").value = `${item.symbol} / ${item.name}`;
+  closeModal();
+  toast(`已选择 ${item.name}（${item.symbol}）作为研究标的`);
+}
+
+function selectInstrument(mode, item) {
+  if (mode === "research") selectResearchInstrument(item);
+  else addWatchInstrument(item);
+}
+
+function renderInstrumentResults(results, provider, mode) {
   const target = $("#instrument-search-results");
   if (!results.length) {
     target.innerHTML = `<div class="instrument-search-empty">没有找到匹配标的。可尝试完整名称、代码，或改为手动填写。</div>`;
     return;
   }
-  target.innerHTML = `<p class="instrument-search-source">${escapeHtml(provider)} · 选择一个标的加入观察池</p>${results.map((item) => `<button type="button" class="instrument-result" data-instrument-symbol="${escapeHtml(item.symbol)}" data-instrument-name="${escapeHtml(item.name)}"><span><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.exchange || "—")}</small></span><code>${escapeHtml(item.symbol)}</code><i>+</i></button>`).join("")}`;
-  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => addWatchInstrument({ symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName })));
+  const action = mode === "research" ? "选择为研究标的" : "选择一个标的加入观察池";
+  target.innerHTML = `<p class="instrument-search-source">${escapeHtml(provider)} · ${action}</p>${results.map((item) => `<button type="button" class="instrument-result" data-instrument-symbol="${escapeHtml(item.symbol)}" data-instrument-name="${escapeHtml(item.name)}"><span><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.exchange || "—")}</small></span><code>${escapeHtml(item.symbol)}</code><i>${mode === "research" ? "→" : "+"}</i></button>`).join("")}`;
+  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => selectInstrument(mode, { symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName })));
 }
 
 async function submitInstrumentSearch(event) {
@@ -247,8 +260,10 @@ async function submitInstrumentSearch(event) {
   submit.textContent = "搜索中…";
   $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty">正在查询本地配置的数据源…</div>`;
   try {
-    const result = await api(`/api/instruments/search?market=${encodeURIComponent(state.market)}&q=${encodeURIComponent(term)}`);
-    renderInstrumentResults(result.results || [], result.provider || "公开证券目录");
+    const market = form.dataset.market || state.market;
+    const mode = form.dataset.mode || "watch";
+    const result = await api(`/api/instruments/search?market=${encodeURIComponent(market)}&q=${encodeURIComponent(term)}`);
+    renderInstrumentResults(result.results || [], result.provider || "公开证券目录", mode);
   } catch (error) {
     $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty error">${escapeHtml(error.message)}。你仍可手动填写。</div>`;
   } finally {
@@ -257,21 +272,24 @@ async function submitInstrumentSearch(event) {
   }
 }
 
-function showManualWatchForm() {
-  $("#instrument-search-body").innerHTML = `<form id="manual-watch-form" class="modal-form"><label>代码<input name="symbol" required placeholder="${state.market === "a-share" ? "例如：601398" : "例如：AAPL"}" /></label><label>名称<input name="name" required placeholder="例如：工商银行 / Apple Inc." /></label><p class="modal-footnote full">手动录入不会校验证券代码；保存前请确认市场和代码正确。</p><div class="modal-actions"><button type="button" class="outline-button" id="back-to-search">返回搜索</button><button class="primary-button" type="submit">加入编辑区</button></div></form>`;
-  $("#back-to-search").addEventListener("click", showInstrumentSearchModal);
-  $("#manual-watch-form").addEventListener("submit", (event) => {
+function showManualInstrumentForm(mode, market) {
+  const action = mode === "research" ? "设为研究标的" : "加入编辑区";
+  $("#instrument-search-body").innerHTML = `<form id="manual-instrument-form" class="modal-form"><label>代码<input name="symbol" required placeholder="${market === "a-share" ? "例如：601398" : "例如：AAPL"}" /></label><label>名称<input name="name" required placeholder="例如：工商银行 / Apple Inc." /></label><p class="modal-footnote full">手动录入不会校验证券代码；请确认市场和代码正确。</p><div class="modal-actions"><button type="button" class="outline-button" id="back-to-search">返回搜索</button><button class="primary-button" type="submit">${action}</button></div></form>`;
+  $("#back-to-search").addEventListener("click", () => showInstrumentSearchModal({ mode, market }));
+  $("#manual-instrument-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
-    addWatchInstrument({ symbol: String(data.symbol).trim().toUpperCase(), name: String(data.name).trim() });
+    selectInstrument(mode, { symbol: String(data.symbol).trim().toUpperCase(), name: String(data.name).trim() });
   });
 }
 
-function showInstrumentSearchModal() {
-  const marketName = marketLabel[state.market];
-  openModal(`<div class="modal-head"><p class="kicker">INSTRUMENT LOOKUP</p><h2>添加${marketName}观察标的</h2><p>${instrumentSearchCopy(state.market)}</p></div><div id="instrument-search-body"><form id="instrument-search-form" class="instrument-search-form"><input name="query" autocomplete="off" autofocus placeholder="${state.market === "a-share" ? "例如：工商银行、GSYH、601398" : "例如：Apple、AAPL"}" /><button class="primary-button" type="submit">搜索</button></form><div id="instrument-search-results" class="instrument-search-results"><div class="instrument-search-empty">输入名称或代码开始搜索。</div></div><div class="modal-actions"><button type="button" class="outline-button" id="manual-watch">手动填写</button><button type="button" class="outline-button" data-modal-cancel>取消</button></div></div>`);
+function showInstrumentSearchModal({ mode = "watch", market = state.market } = {}) {
+  const marketName = marketLabel[market];
+  const title = mode === "research" ? `选择${marketName}研究标的` : `添加${marketName}观察标的`;
+  const placeholder = market === "a-share" ? "例如：工商银行、GSYH、601398" : "例如：Apple、AAPL";
+  openModal(`<div class="modal-head"><p class="kicker">INSTRUMENT LOOKUP</p><h2>${title}</h2><p>${instrumentSearchCopy(market, mode)}</p></div><div id="instrument-search-body"><form id="instrument-search-form" class="instrument-search-form" data-mode="${mode}" data-market="${market}"><input name="query" autocomplete="off" autofocus placeholder="${placeholder}" /><button class="primary-button" type="submit">搜索</button></form><div id="instrument-search-results" class="instrument-search-results"><div class="instrument-search-empty">输入名称或代码开始搜索。</div></div><div class="modal-actions"><button type="button" class="outline-button" id="manual-instrument">手动填写</button><button type="button" class="outline-button" data-modal-cancel>取消</button></div></div>`);
   $("#instrument-search-form").addEventListener("submit", submitInstrumentSearch);
-  $("#manual-watch").addEventListener("click", showManualWatchForm);
+  $("#manual-instrument").addEventListener("click", () => showManualInstrumentForm(mode, market));
   $("#instrument-search-form").elements.query.focus();
 }
 
@@ -407,6 +425,7 @@ $("#add-watch").addEventListener("click", showInstrumentSearchModal);
 $("#record-transaction").addEventListener("click", showTransactionModal);
 $("#save-market").addEventListener("click", saveMarket);
 $("#analysis-form").addEventListener("submit", startAnalysis);
+$("#search-analysis-target").addEventListener("click", () => showInstrumentSearchModal({ mode: "research", market: $("#analysis-market").value }));
 $("#analysis-type").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
 $("#refresh-all").addEventListener("click", refreshAQuotes);
