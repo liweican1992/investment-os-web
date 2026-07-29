@@ -9,14 +9,14 @@ const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
 const statusLabel = { queued: "排队中", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理", cancelled: "已取消" };
 const researchModes = {
-  deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: "例如：600350 / 山东高速", searchable: true },
-  "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: "例如：601398 / 工商银行", searchable: true },
+  deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: { "a-share": "例如：600350 / 山东高速", us: "例如：NVDA / 英伟达" }, searchable: true },
+  "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：AAPL / Apple" }, searchable: true },
   industry: { label: "行业与产业链", skill: "$industry-research", summary: "验证主题逻辑、梳理产业链，并筛选潜在受益标的。", targetLabel: "行业／主题", targetPlaceholder: "例如：AI 推理算力 / 高股息银行", searchable: false },
-  earnings: { label: "财报／公告解读", skill: "$earnings-review", summary: "聚焦最新财报、业绩预告或重大公告对投资论点的影响。", targetLabel: "公司／公告主体", targetPlaceholder: "例如：NVDA / 英伟达", searchable: true },
-  news: { label: "异动与新闻归因", skill: "$news-pulse", summary: "梳理事件时间线，判断股价异动是否触发论文重审。", targetLabel: "异动标的", targetPlaceholder: "例如：AAPL / 苹果", searchable: true },
-  management: { label: "管理层研究", skill: "$management-deep-dive", summary: "研究管理层能力、激励、治理与资本配置记录。", targetLabel: "目标公司", targetPlaceholder: "例如：MSFT / 微软", searchable: true },
-  quality: { label: "质量初筛", skill: "$quality-screen", summary: "用质量指标快速排除不符合长期投资标准的标的。", targetLabel: "待筛选标的", targetPlaceholder: "例如：600519 / 贵州茅台", searchable: true },
-  thesis: { label: "投资论文追踪", skill: "$thesis-tracker", summary: "复核已持仓或已研究标的的核心论点是否仍然成立。", targetLabel: "已研究／持仓标的", targetPlaceholder: "例如：QQQ / 纳斯达克 100 ETF", searchable: true },
+  earnings: { label: "财报／公告解读", skill: "$earnings-review", summary: "聚焦最新财报、业绩预告或重大公告对投资论点的影响。", targetLabel: "公司／公告主体", targetPlaceholder: { "a-share": "例如：600660 / 福耀玻璃", us: "例如：NVDA / 英伟达" }, searchable: true },
+  news: { label: "异动与新闻归因", skill: "$news-pulse", summary: "梳理事件时间线，判断股价异动是否触发论文重审。", targetLabel: "异动标的", targetPlaceholder: { "a-share": "例如：600519 / 贵州茅台", us: "例如：AAPL / Apple" }, searchable: true },
+  management: { label: "管理层研究", skill: "$management-deep-dive", summary: "研究管理层能力、激励、治理与资本配置记录。", targetLabel: "目标公司", targetPlaceholder: { "a-share": "例如：600036 / 招商银行", us: "例如：MSFT / Microsoft" }, searchable: true },
+  quality: { label: "质量初筛", skill: "$quality-screen", summary: "用质量指标快速排除不符合长期投资标准的标的。", targetLabel: "待筛选标的", targetPlaceholder: { "a-share": "例如：600519 / 贵州茅台", us: "例如：COST / Costco" }, searchable: true },
+  thesis: { label: "投资论文追踪", skill: "$thesis-tracker", summary: "复核已持仓或已研究标的的核心论点是否仍然成立。", targetLabel: "已研究／持仓标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：QQQ / 纳斯达克 100 ETF" }, searchable: true },
   "dividend-bank": { label: "A 股红利／银行专项", skill: "$a-share-dividend-bank", summary: "适用于银行及高分红标的：红利风格、除权填息与仓位纪律。", targetLabel: "A 股银行／红利标的", targetPlaceholder: "例如：601398 / 工商银行", searchable: true, aShareOnly: true },
 };
 
@@ -248,7 +248,10 @@ function updateAnalysisForm() {
   $("#analysis-target").disabled = !isResearch;
   $("#analysis-notes").disabled = !isResearch;
   $("#analysis-target-label").textContent = mode.targetLabel;
-  $("#analysis-target").placeholder = mode.targetPlaceholder;
+  const targetPlaceholder = typeof mode.targetPlaceholder === "object"
+    ? mode.targetPlaceholder[market] || mode.targetPlaceholder["a-share"]
+    : mode.targetPlaceholder;
+  $("#analysis-target").placeholder = targetPlaceholder;
   $("#search-analysis-target").hidden = !mode.searchable;
   $("#analysis-target-help").textContent = mode.searchable ? "可按股票名称或代码搜索，选中后自动填写。" : "请填写行业、主题或产业链方向；该模式不需要选择单只股票。";
   $("#research-mode-note").innerHTML = `<b>${mode.skill}</b> · ${mode.summary}`;
