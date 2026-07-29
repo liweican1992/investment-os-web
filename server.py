@@ -399,7 +399,7 @@ def target_symbol(market: str, target: str) -> str:
     return match.group(0).upper() if match else ""
 
 
-def execution_profile(analysis_type: str = "") -> dict[str, Any]:
+def execution_profile(analysis_type: str = "", network_supplement: bool = False) -> dict[str, Any]:
     global EXECUTION_PROFILE_CACHE, EXECUTION_PROFILE_CHECKED_AT
     if EXECUTION_PROFILE_CACHE and time.monotonic() - EXECUTION_PROFILE_CHECKED_AT < 60:
         profile = dict(EXECUTION_PROFILE_CACHE)
@@ -407,6 +407,11 @@ def execution_profile(analysis_type: str = "") -> dict[str, Any]:
             profile.update({
                 "sandbox": "深度研究：workspace-write + 自动批准 + 已启用命令联网与实时网页检索",
                 "source_policy": "持仓、观察池和网页行情仅使用冻结快照；公司公开资料可联网补齐，必须在归档来源清单中记录 URL、时间与核验状态。",
+            })
+        elif analysis_type == "close-review" and network_supplement:
+            profile.update({
+                "sandbox": "联网补充复盘：workspace-write + 自动批准 + 已启用命令联网与实时网页检索",
+                "source_policy": "持仓、成本、价格、市值和指数仅使用冻结快照；联网仅补充公告、新闻和行业背景，必须记录 URL、时间与核验状态。",
             })
         return profile
     executable = shutil.which("codex")
@@ -438,7 +443,7 @@ def execution_profile(analysis_type: str = "") -> dict[str, Any]:
     }
     EXECUTION_PROFILE_CACHE = profile
     EXECUTION_PROFILE_CHECKED_AT = time.monotonic()
-    return execution_profile(analysis_type)
+    return execution_profile(analysis_type, network_supplement)
 
 
 def eastmoney_fundamentals(symbol: str) -> dict[str, Any]:
@@ -539,7 +544,7 @@ def load_research_bundle(paths: dict[str, Path], bundle_id: str) -> dict[str, An
     return read_json(matches[0], None) if len(matches) == 1 else None
 
 
-def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "", research_bundle_id: str = "") -> dict[str, Any]:
+def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "", research_bundle_id: str = "", network_supplement: bool = False) -> dict[str, Any]:
     """Describe exactly what the next analysis will freeze without writing anything."""
     if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
         raise ValueError("任务类型或市场不支持")
@@ -605,7 +610,8 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "analysis_type": analysis_type,
         "research_mode": mode_key if analysis_type == "research" else "",
         "research_mode_label": mode["label"] if analysis_type == "research" and mode else "",
-        "execution_profile": execution_profile(analysis_type),
+        "network_supplement": bool(network_supplement and market == "a-share" and analysis_type == "close-review"),
+        "execution_profile": execution_profile(analysis_type, bool(network_supplement and market == "a-share" and analysis_type == "close-review")),
         "research_data": research_bundle,
         "research_data_required": mode["required_data"] if analysis_type == "research" and mode else [],
         "target": target,
@@ -1083,6 +1089,9 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
     mode = RESEARCH_MODES.get(str(record.get("research_mode", "deep")), RESEARCH_MODES["deep"])
     archive_file = result_file or context_file.with_name("result.md")
     if record["market"] == "a-share" and record["analysis_type"] == "close-review":
+        network_instruction = f"""
+本次已明确启用“联网补充复盘”。在不改变任何冻结事实的前提下，可联网查询公告、新闻和行业背景；每一条用于判断的外部资料必须记录 URL、访问或披露时间、来源与核验状态，并写入 `{research_sources_file or context_file.with_name('research-sources.md')}`。报告另设“联网补充（非冻结事实）”小节，明确它们不能替换持仓、成本、价格、市值和指数。不得上传本机文件、完整持仓、账户或其他敏感信息。
+""" if record.get("network_supplement") else ""
         return f"""这是一次网页工作台的 A 股真实持仓收盘复盘，不是通用摘要。
 
 必须先读取并严格遵循 `$a-share-portfolio-close-review`。不得以泛化复盘模板替代它。
@@ -1092,7 +1101,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 
 网页模式硬性规则：
 1. `market_data.positions` 是本次真实持仓数量、成本、收盘价与市值的唯一事实；`market_data.watchlist` 是唯一观察池事实；`market_data.last_quote_refresh` 是唯一指数、来源和时间事实。
-2. 不读取旧报告、`ai-berkshire` 文件或外部决策台账来覆盖、补造或改写快照。不要重新拉取行情；网页已在冻结前完成刷新。快照缺数据时必须如实写缺口。
+2. 不读取旧报告、`ai-berkshire` 文件或外部决策台账来覆盖、补造或改写快照。不要重新拉取行情；网页已在冻结前完成刷新。快照缺数据时必须如实写缺口。{network_instruction}
 3. 不执行 `decision_journal`、不追加外部 CSV、不修改网页持仓或观察池。网页分析目录中的 `context.json` 与 `result.md` 已是不可覆盖档案。
 4. 账面浮盈亏只在成本有效时计算；没有逐标的前收时，不得把相对成本变化写成今日盈亏。观察池没有当日价格时，不得声称触发或未触发。
 5. 输出严格采用 Skill 的固定结构，且每项判断标为“事实 / 判断 / 待验证条件”。报告末尾的“工作流执行记录”要写明使用的 Skill 与冻结快照路径。
@@ -1212,10 +1221,10 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
             enqueue_analysis(paths, run_dir)
 
 
-def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: str, analysis_type: str) -> list[str]:
-    """Build the exact Codex invocation so research-only permissions stay auditable."""
+def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: str, analysis_type: str, network_supplement: bool = False) -> list[str]:
+    """Build the exact Codex invocation so network-enabled runs stay auditable."""
     command = [executable, "exec", "--json", "--skip-git-repo-check", "--cd", str(workspace)]
-    if analysis_type == "research":
+    if analysis_type == "research" or (analysis_type == "close-review" and network_supplement):
         command.extend([
             "--sandbox", "workspace-write",
             "--config", 'approval_policy="never"',
@@ -1239,13 +1248,13 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     research_sources_path = run_dir / "research-sources.md"
     record["status"] = "running"
     record["started_at"] = now()
-    record["status_detail"] = "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
+    record["status_detail"] = "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
     with WRITE_LOCK:
         write_json(record_path, record)
 
     executable = shutil.which("codex")
     prompt = create_prompt(record, context_path, research_sources_path, result_path)
-    command = codex_command(executable, paths["root"], summary_path, prompt, record["analysis_type"]) if executable else []
+    command = codex_command(executable, paths["root"], summary_path, prompt, record["analysis_type"], bool(record.get("network_supplement"))) if executable else []
     execution = {
         "schema": "investment-os/codex-execution-v1",
         "started_at": record["started_at"],
@@ -1769,6 +1778,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     str(body.get("target", "")),
                     research_mode,
                     research_bundle_id,
+                    bool(body.get("network_supplement")),
                 )
                 if refreshed:
                     preflight["quotes_refreshed"] = True
@@ -1783,7 +1793,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 target = str(body.get("target", "")).strip()
                 research_mode = str(body.get("research_mode", ""))
                 research_bundle_id = str(body.get("research_bundle_id", ""))
-                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode, research_bundle_id)
+                network_supplement = bool(body.get("network_supplement"))
+                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode, research_bundle_id, network_supplement)
                 if not preflight["can_start"]:
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
@@ -1808,7 +1819,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "research_mode": preflight["research_mode"],
                     "research_mode_label": preflight["research_mode_label"],
                     "research_bundle_id": research_bundle_id if analysis_type == "research" else "",
-                "execution_profile": preflight["execution_profile"],
+                    "network_supplement": preflight["network_supplement"],
+                    "execution_profile": preflight["execution_profile"],
                     "target": target,
                     "notes": str(body.get("notes", "")).strip(),
                     "created_at": now(),
