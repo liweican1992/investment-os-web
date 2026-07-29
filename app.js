@@ -436,7 +436,7 @@ function preflightFacts(preflight) {
 
 function researchDataFacts(bundle, requirements) {
   const labels = { market_context: "市场快照", quote: "目标行情", fundamentals: "财务数据", announcements: "公告与事件" };
-  if (!bundle) return `<section class="research-readiness missing"><div><p class="kicker">RESEARCH DATA</p><h3>尚未准备研究数据</h3><p>会刷新当前市场快照，并将目标行情、财务数据和公告事件以带来源的文件冻结在本机。</p></div></section>`;
+  if (!bundle) return `<section class="research-readiness missing"><div><p class="kicker">RESEARCH DATA</p><h3>尚未准备网页预检数据</h3><p>本机 Codex 会在深度研究中联网补齐公开资料，并将来源和核验状态归档；持仓与网页行情仍以冻结快照为准。</p></div></section>`;
   const source = bundle.sources || {};
   const items = requirements.map((key) => {
     const item = source[key] || {};
@@ -450,7 +450,7 @@ function researchDataFacts(bundle, requirements) {
 
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
-  const frozenNote = payload.analysis_type === "research" && preflight.research_data ? "研究数据包与组合、观察池会在确认后一起写入不可覆盖的输入快照；报告只能引用包内明确标注为可用的数据。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
+  const frozenNote = payload.analysis_type === "research" ? "组合、观察池和网页行情会冻结为不可覆盖的输入事实；本机 Codex 将联网补齐公司公开资料，并把外部来源与核验状态写入本次分析档案。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
   const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
   const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
   const prepareButton = payload.analysis_type === "research" ? `<button id="prepare-research-data" class="outline-button">${preflight.research_data ? "刷新并更新研究数据" : "准备研究数据"}</button>` : "";
@@ -546,7 +546,7 @@ async function showAnalysis(id) {
     const resultMeta = data.result_meta || {};
     const researchData = data.research_data || {};
     const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : "运行中或旧记录";
-    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "结果元数据", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
+    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "结果元数据", "research-sources.md": "外部来源核验", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
     const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
     const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
     const sources = resultMeta.research_sources || researchData.sources || {};
