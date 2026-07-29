@@ -4,7 +4,7 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8766/");
 }
 
-const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null };
+const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1 };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
 const statusLabel = { queued: "排队中", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理", cancelled: "已取消" };
@@ -130,7 +130,7 @@ function renderOverview() {
   renderMarketSnapshot("#index-strip", "a-share", markets["a-share"]?.last_quote_refresh);
   renderMarketSnapshot("#us-index-strip", "us", markets.us?.last_quote_refresh);
   document.querySelectorAll("[data-refresh-market]").forEach((button) => button.addEventListener("click", () => refreshMarketQuotes(button.dataset.refreshMarket)));
-  renderAnalysisRows($("#overview-analyses"), state.dashboard?.recent_analyses || [], false);
+  renderAnalysisRows($("#overview-analyses"), state.analyses.filter((record) => record.status === "completed").slice(0, 5), false);
 }
 
 function renderMarketSnapshot(root, market, refresh) {
@@ -540,17 +540,44 @@ async function runAnalysis(payload) {
   } catch (error) { toast(error.message); }
 }
 
-function renderLiveAnalyses() { renderAnalysisRows($("#live-analyses"), state.analyses.slice(0, 7), false); }
+function renderLiveAnalyses() {
+  const root = $("#live-analyses");
+  const active = state.analyses.filter((record) => ["queued", "running", "failed", "blocked"].includes(record.status));
+  if (!active.length) {
+    root.innerHTML = `<div class="queue-empty"><div><b>当前没有运行或待处理的任务。</b><span>已完成的报告统一保存在分析记录中。</span></div><button class="quiet-button" data-open-history>打开分析记录 →</button></div>`;
+    root.querySelector("[data-open-history]")?.addEventListener("click", () => showView("history"));
+    return;
+  }
+  root.innerHTML = active.map((record) => `<button class="analysis-row" data-open-analysis="${escapeHtml(record.id)}"><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div class="analysis-copy"><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(record.status_detail || "等待执行")}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></button>`).join("");
+  root.querySelectorAll("[data-open-analysis]").forEach((button) => button.addEventListener("click", () => {
+    state.selectedAnalysis = button.dataset.openAnalysis;
+    showView("history");
+  }));
+}
 
 function renderHistory() {
   const market = $("#history-market").value;
   const status = $("#history-status").value;
   const filtered = state.analyses.filter((record) => (market === "all" || record.market === market) && (status === "all" || record.status === status));
-  renderAnalysisRows($("#history-analyses"), filtered, true);
-  if (!filtered.some((record) => record.id === state.selectedAnalysis)) {
+  const pageSize = 8;
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  state.historyPage = Math.min(Math.max(state.historyPage, 1), pageCount);
+  const start = (state.historyPage - 1) * pageSize;
+  const pageRecords = filtered.slice(start, start + pageSize);
+  renderAnalysisRows($("#history-analyses"), pageRecords, true);
+  const pagination = $("#history-pagination");
+  pagination.innerHTML = filtered.length
+    ? `<button class="outline-button" data-history-page="prev" ${state.historyPage === 1 ? "disabled" : ""}>← 上一页</button><span>第 ${state.historyPage} / ${pageCount} 页 · 共 ${filtered.length} 条</span><button class="outline-button" data-history-page="next" ${state.historyPage === pageCount ? "disabled" : ""}>下一页 →</button>`
+    : "";
+  pagination.querySelectorAll("[data-history-page]").forEach((button) => button.addEventListener("click", () => {
+    state.historyPage += button.dataset.historyPage === "next" ? 1 : -1;
     state.selectedAnalysis = null;
-    if (filtered.length) {
-      showAnalysis(filtered[0].id);
+    renderHistory();
+  }));
+  if (!pageRecords.some((record) => record.id === state.selectedAnalysis)) {
+    state.selectedAnalysis = null;
+    if (pageRecords.length) {
+      showAnalysis(pageRecords[0].id);
     } else {
       $("#analysis-detail").innerHTML = `<p class="empty-state">当前筛选条件下没有分析记录。</p>`;
     }
@@ -632,8 +659,11 @@ $("#analysis-market").addEventListener("change", updateAnalysisForm);
 $("#research-mode").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
 $("#refresh-all").addEventListener("click", refreshGlobalControl);
-$("#history-market").addEventListener("change", renderHistory);
-$("#history-status").addEventListener("change", renderHistory);
+[$("#history-market"), $("#history-status")].forEach((control) => control.addEventListener("change", () => {
+  state.historyPage = 1;
+  state.selectedAnalysis = null;
+  renderHistory();
+}));
 document.querySelectorAll("[data-quick]").forEach((button) => button.addEventListener("click", () => { const [market, type] = button.dataset.quick.split(":"); $("#analysis-market").value = market; $("#analysis-type").value = type; updateAnalysisForm(); showView("studio"); }));
 updateAnalysisForm();
 updateGlobalRefreshControl();
