@@ -60,6 +60,50 @@ function renderStatus() {
   target.className = `codex-status ${ready ? "ready" : "missing"}`;
   $("#workspace-label").textContent = state.health?.workspace || "本机工作区不可用";
   $("#workspace-path").textContent = state.health?.workspace || "—";
+  renderOpenBBStatus(state.health?.openbb);
+}
+
+function renderOpenBBStatus(status) {
+  const root = $("#openbb-service");
+  if (!root) return;
+  if (!status) {
+    root.innerHTML = `<article class="openbb-card loading"><p class="kicker">OPENBB LOCAL API</p><h2>正在检测本机 OpenBB…</h2></article>`;
+    return;
+  }
+  const config = status.config || {};
+  const running = status.state === "running";
+  const action = running
+    ? status.can_stop ? `<button id="openbb-toggle" class="outline-button">停止 API</button>` : `<button class="outline-button" disabled>由外部进程运行</button>`
+    : `<button id="openbb-toggle" class="primary-button" ${status.can_start ? "" : "disabled"}>启动 API</button>`;
+  const compatibilityNote = config.startup_mode === "compatibility-no-lifespan" ? "当前以兼容模式启动，跳过会因本机证书失败的 CFTC 初始化钩子。" : "";
+  const message = running
+    ? `${escapeHtml(status.api_title || "OpenBB Platform API")}${status.api_version ? ` · ${escapeHtml(status.api_version)}` : ""}`
+    : status.runtime_ready ? "API 未常驻；可按需启动，停止后不影响已保存的行情快照。" : escapeHtml(status.runtime_error || "未找到可用的 OpenBB SDK/API 环境。");
+  root.innerHTML = `<article class="openbb-card ${escapeHtml(status.state)}"><div class="openbb-card-head"><div><p class="kicker">OPENBB LOCAL API</p><h2>${escapeHtml(status.label || "检测中")}</h2></div><span class="service-state ${escapeHtml(status.state)}">${running ? "RUNNING" : status.state === "stopped" ? "READY" : "MISSING"}</span></div><p>${message}</p><div class="openbb-config"><span>地址：<code>${escapeHtml(config.url || "—")}</code></span><span>运行时：<code>${escapeHtml(config.python || "—")}</code></span></div><div class="openbb-actions">${action}<button id="openbb-refresh" class="outline-button">刷新状态 ↻</button></div><small>${running && !status.managed ? "检测到外部启动的 API；为保护其他任务，网页不会提供停止操作。" : `${compatibilityNote} 启动日志会保存在本机 logs/openbb-api.log。`}</small></article>`;
+  $("#openbb-toggle")?.addEventListener("click", () => toggleOpenBB(running));
+  $("#openbb-refresh")?.addEventListener("click", refreshOpenBB);
+}
+
+async function refreshOpenBB() {
+  try {
+    const status = await api("/api/openbb/status");
+    state.health = { ...(state.health || {}), openbb: status };
+    renderOpenBBStatus(status);
+  } catch (error) { toast(`OpenBB 状态检查失败：${error.message}`); }
+}
+
+async function toggleOpenBB(running) {
+  const button = $("#openbb-toggle");
+  if (button) { button.disabled = true; button.textContent = running ? "正在停止…" : "正在启动…"; }
+  try {
+    const result = await api(running ? "/api/openbb/stop" : "/api/openbb/start", { method: "POST", body: "{}" });
+    state.health = { ...(state.health || {}), openbb: result.openbb };
+    renderOpenBBStatus(result.openbb);
+    toast(running ? "OpenBB API 已停止" : "OpenBB API 已启动并通过本机健康检查");
+  } catch (error) {
+    toast(`OpenBB 操作失败：${error.message}`);
+    await refreshOpenBB();
+  }
 }
 
 function renderOverview() {

@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 from html import escape
 import json
+import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -35,6 +37,11 @@ ANALYSIS_WORKER_STARTED = False
 ANALYSIS_WORKER_LOCK = threading.Lock()
 EXECUTION_PROFILE_CACHE: dict[str, Any] = {}
 EXECUTION_PROFILE_CHECKED_AT = 0.0
+OPENBB_STATUS_CACHE: dict[str, Any] = {}
+OPENBB_STATUS_CHECKED_AT = 0.0
+OPENBB_STATUS_CACHE_WORKSPACE = ""
+OPENBB_RUNTIME_CACHE: dict[str, Any] = {}
+OPENBB_RUNTIME_CHECKED_AT = 0.0
 
 RESEARCH_MODES = {
     "deep": {"label": "完整深度研究", "primary_skill": "investment-research", "supporting_skills": ["uzi"], "required_data": ["quote", "fundamentals", "announcements"]},
@@ -99,6 +106,167 @@ def workspace_paths(workspace: Path) -> dict[str, Path]:
         "backups": workspace / "backups",
         "logs": workspace / "logs",
     }
+
+
+def openbb_service_config(paths: dict[str, Path]) -> dict[str, Any]:
+    """Resolve an optional local OpenBB Platform API without requiring a key."""
+    document = read_json(paths["config"], {})
+    configured = document.get("services", {}).get("openbb", {}) if isinstance(document, dict) else {}
+    if not isinstance(configured, dict):
+        configured = {}
+    default_python = Path.home() / "Desktop" / "AI美股" / "openbb-local" / ".venv" / "bin" / "python"
+    python_value = os.environ.get("INVESTMENT_OS_OPENBB_PYTHON") or configured.get("python") or str(default_python)
+    python_path = Path(str(python_value)).expanduser()
+    try:
+        port = int(os.environ.get("INVESTMENT_OS_OPENBB_PORT") or configured.get("port") or 6900)
+    except (TypeError, ValueError):
+        port = 6900
+    if not 1025 <= port <= 65535:
+        port = 6900
+    cwd_value = configured.get("cwd") or str(python_path.parent.parent)
+    return {
+        "python": str(python_path),
+        "cwd": str(Path(str(cwd_value)).expanduser()),
+        "host": "127.0.0.1",
+        "port": port,
+        "url": f"http://127.0.0.1:{port}",
+        "startup_mode": "compatibility-no-lifespan",
+        "pid_file": paths["logs"] / "openbb-api.pid.json",
+    }
+
+
+def probe_openbb_api(config: dict[str, Any]) -> dict[str, Any]:
+    """Identify a running OpenAPI service by its OpenAPI document, not its port alone."""
+    try:
+        request = Request(f"{config['url']}/openapi.json", headers={"Accept": "application/json"})
+        payload = json.loads(urlopen(request, timeout=1.5).read().decode("utf-8"))
+        if isinstance(payload, dict) and payload.get("openapi"):
+            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+            return {"running": True, "api_title": info.get("title") or "OpenBB Platform API", "api_version": info.get("version")}
+    except Exception:  # noqa: BLE001
+        pass
+    return {"running": False}
+
+
+def process_is_openbb(pid: Any) -> bool:
+    try:
+        pid_number = int(pid)
+        if pid_number <= 1:
+            return False
+        command = subprocess.run(["ps", "-p", str(pid_number), "-o", "command="], capture_output=True, text=True, timeout=2, check=False).stdout.lower()
+        return "openbb_platform_api" in command
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def openbb_status(paths: dict[str, Path], refresh: bool = False) -> dict[str, Any]:
+    global OPENBB_STATUS_CACHE, OPENBB_STATUS_CHECKED_AT, OPENBB_STATUS_CACHE_WORKSPACE, OPENBB_RUNTIME_CACHE, OPENBB_RUNTIME_CHECKED_AT
+    workspace_key = str(paths["root"])
+    if not refresh and OPENBB_STATUS_CACHE and OPENBB_STATUS_CACHE_WORKSPACE == workspace_key and time.monotonic() - OPENBB_STATUS_CHECKED_AT < 3:
+        return dict(OPENBB_STATUS_CACHE)
+    config = openbb_service_config(paths)
+    python_path = Path(config["python"])
+    runtime_ready = False
+    runtime_error = "未找到配置的 OpenBB Python 环境"
+    cached_runtime = OPENBB_RUNTIME_CACHE if OPENBB_RUNTIME_CACHE.get("python") == str(python_path) and time.monotonic() - OPENBB_RUNTIME_CHECKED_AT < 60 else {}
+    if cached_runtime:
+        runtime_ready = bool(cached_runtime.get("ready"))
+        runtime_error = str(cached_runtime.get("error") or "")
+    elif python_path.is_file() and os.access(python_path, os.X_OK):
+        try:
+            check = subprocess.run(
+                [str(python_path), "-c", "from importlib.util import find_spec; assert find_spec('openbb') and find_spec('openbb_platform_api')"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            runtime_ready = check.returncode == 0
+            runtime_error = (check.stderr or check.stdout or "OpenBB SDK/API 导入失败").strip()[-500:] if not runtime_ready else ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            runtime_error = str(exc)
+    OPENBB_RUNTIME_CACHE = {"python": str(python_path), "ready": runtime_ready, "error": runtime_error}
+    OPENBB_RUNTIME_CHECKED_AT = time.monotonic()
+    api = probe_openbb_api(config)
+    managed = read_json(config["pid_file"], {})
+    pid = managed.get("pid") if isinstance(managed, dict) else None
+    managed_running = process_is_openbb(pid)
+    if api["running"]:
+        state, label = "running", "API 已运行"
+    elif runtime_ready:
+        state, label = "stopped", "SDK 已就绪，API 未启动"
+    else:
+        state, label = "unavailable", "OpenBB 运行时不可用"
+    status = {
+        "state": state,
+        "label": label,
+        "runtime_ready": runtime_ready,
+        "runtime_error": runtime_error,
+        "api_running": api["running"],
+        "api_title": api.get("api_title"),
+        "api_version": api.get("api_version"),
+        "managed": managed_running,
+        "pid": pid if managed_running else None,
+        "can_start": runtime_ready and not api["running"],
+        "can_stop": api["running"] and managed_running,
+        "config": {key: config[key] for key in ("python", "cwd", "host", "port", "url", "startup_mode")},
+    }
+    OPENBB_STATUS_CACHE = status
+    OPENBB_STATUS_CHECKED_AT = time.monotonic()
+    OPENBB_STATUS_CACHE_WORKSPACE = workspace_key
+    return dict(status)
+
+
+def start_openbb_api(paths: dict[str, Path]) -> dict[str, Any]:
+    config = openbb_service_config(paths)
+    current = openbb_status(paths, refresh=True)
+    if current["api_running"]:
+        return current
+    if not current["runtime_ready"]:
+        raise ValueError(f"OpenBB 运行时不可用：{current['runtime_error']}")
+    log_path = paths["logs"] / "openbb-api.log"
+    # The user's current OpenBB bundle has a CFTC startup hook that fails its
+    # remote certificate check.  Uvicorn's no-lifespan mode keeps the local
+    # REST endpoints available without silently retrying an unrelated feed.
+    command = [str(config["python"]), "-m", "uvicorn", "openbb_platform_api.main:app", "--host", config["host"], "--port", str(config["port"]), "--lifespan", "off"]
+    try:
+        with log_path.open("a", encoding="utf-8") as log_file:
+            process = subprocess.Popen(command, cwd=config["cwd"], stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as exc:
+        raise ValueError(f"无法启动 OpenBB API：{exc}") from exc
+    write_json(config["pid_file"], {"pid": process.pid, "started_at": now(), "command": command, "log_file": str(log_path.relative_to(paths["root"]))})
+    for _ in range(30):
+        time.sleep(0.5)
+        status = openbb_status(paths, refresh=True)
+        if status["api_running"]:
+            return status
+        if process.poll() is not None:
+            break
+    status = openbb_status(paths, refresh=True)
+    raise ValueError(f"OpenBB API 未能在 15 秒内就绪；请查看 {log_path.relative_to(paths['root'])}。")
+
+
+def stop_openbb_api(paths: dict[str, Path]) -> dict[str, Any]:
+    config = openbb_service_config(paths)
+    managed = read_json(config["pid_file"], {})
+    pid = managed.get("pid") if isinstance(managed, dict) else None
+    if not process_is_openbb(pid):
+        raise ValueError("只能停止由本工作台启动的 OpenBB API；检测到的外部服务不会被网页终止。")
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError as exc:
+        raise ValueError(f"停止 OpenBB API 失败：{exc}") from exc
+    for _ in range(8):
+        time.sleep(0.25)
+        if not process_is_openbb(pid):
+            break
+    if process_is_openbb(pid):
+        raise ValueError("OpenBB API 仍在退出中；请稍后刷新状态。")
+    try:
+        config["pid_file"].unlink()
+    except FileNotFoundError:
+        pass
+    return openbb_status(paths, refresh=True)
 
 
 def seed_a_share() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -244,17 +412,14 @@ def execution_profile() -> dict[str, Any]:
             version = "版本读取失败"
     openbb_cli = shutil.which("openbb")
     openbb_python = False
-    if not openbb_cli:
+    candidates = [shutil.which("python3") or "python3", str(Path.home() / "Desktop" / "AI美股" / "openbb-local" / ".venv" / "bin" / "python")]
+    for candidate in candidates:
         try:
-            openbb_python = subprocess.run(
-                [shutil.which("python3") or "python3", "-c", "import openbb"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            ).returncode == 0
-        except OSError:
-            openbb_python = False
+            if subprocess.run([candidate, "-c", "from importlib.util import find_spec; assert find_spec('openbb') and find_spec('openbb_platform_api')"], capture_output=True, text=True, timeout=3, check=False).returncode == 0:
+                openbb_python = True
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
     profile = {
         "runner": "codex exec",
         "codex_found": bool(executable),
@@ -1191,7 +1356,10 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         query = parse_qs(parsed.query)
         try:
             if parsed.path == "/api/health":
-                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "queue_depth": queue_position(), "time": now()})
+                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "time": now()})
+                return
+            if parsed.path == "/api/openbb/status":
+                self.send_json(openbb_status(self.paths, refresh=True))
                 return
             if parsed.path == "/api/dashboard":
                 markets = {market: get_market_data(self.paths, market) for market in ("a-share", "us")}
@@ -1304,6 +1472,12 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     write_json(portfolio_path, portfolio_document)
                     write_json(market_document(self.paths, market, "watchlist"), {"market": market, "updated_at": now(), "items": watchlist})
                 self.send_json({"ok": True, "updated_at": now()})
+                return
+            if self.path == "/api/openbb/start":
+                self.send_json({"ok": True, "openbb": start_openbb_api(self.paths)}, HTTPStatus.ACCEPTED)
+                return
+            if self.path == "/api/openbb/stop":
+                self.send_json({"ok": True, "openbb": stop_openbb_api(self.paths)})
                 return
             if self.path == "/api/market/refresh-quotes":
                 market = body.get("market", "a-share")
