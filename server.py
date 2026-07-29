@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from html import escape
 import json
+import queue
 import re
 import shutil
 import subprocess
@@ -29,17 +30,35 @@ from urllib.request import Request, urlopen
 APP_ROOT = Path(__file__).resolve().parent
 SEED_FILE = APP_ROOT / "data.json"
 WRITE_LOCK = threading.RLock()
+ANALYSIS_QUEUE: queue.Queue[tuple[dict[str, Path], Path]] = queue.Queue()
+ANALYSIS_WORKER_STARTED = False
+ANALYSIS_WORKER_LOCK = threading.Lock()
+EXECUTION_PROFILE_CACHE: dict[str, Any] = {}
+EXECUTION_PROFILE_CHECKED_AT = 0.0
 
 RESEARCH_MODES = {
-    "deep": {"label": "完整深度研究", "primary_skill": "investment-research", "supporting_skills": ["uzi"]},
-    "buy-check": {"label": "买入前检查", "primary_skill": "investment-checklist"},
-    "industry": {"label": "行业与产业链", "primary_skill": "industry-research"},
-    "earnings": {"label": "财报／公告解读", "primary_skill": "earnings-review"},
-    "news": {"label": "异动与新闻归因", "primary_skill": "news-pulse"},
-    "management": {"label": "管理层研究", "primary_skill": "management-deep-dive"},
-    "quality": {"label": "质量初筛", "primary_skill": "quality-screen"},
-    "thesis": {"label": "投资论文追踪", "primary_skill": "thesis-tracker"},
-    "dividend-bank": {"label": "A 股红利／银行专项", "primary_skill": "a-share-dividend-bank", "a_share_only": True},
+    "deep": {"label": "完整深度研究", "primary_skill": "investment-research", "supporting_skills": ["uzi"], "required_data": ["quote", "fundamentals", "announcements"]},
+    "buy-check": {"label": "买入前检查", "primary_skill": "investment-checklist", "required_data": ["quote", "fundamentals", "announcements"]},
+    "industry": {"label": "行业与产业链", "primary_skill": "industry-research", "required_data": ["market_context"]},
+    "earnings": {"label": "财报／公告解读", "primary_skill": "earnings-review", "required_data": ["quote", "fundamentals", "announcements"]},
+    "news": {"label": "异动与新闻归因", "primary_skill": "news-pulse", "required_data": ["quote", "announcements"]},
+    "management": {"label": "管理层研究", "primary_skill": "management-deep-dive", "required_data": ["fundamentals", "announcements"]},
+    "quality": {"label": "质量初筛", "primary_skill": "quality-screen", "required_data": ["fundamentals"]},
+    "thesis": {"label": "投资论文追踪", "primary_skill": "thesis-tracker", "required_data": ["quote", "fundamentals", "announcements"]},
+    "dividend-bank": {"label": "A 股红利／银行专项", "primary_skill": "a-share-dividend-bank", "a_share_only": True, "required_data": ["quote", "fundamentals", "announcements"]},
+}
+
+RESEARCH_DATA_LABELS = {"market_context": "市场快照", "quote": "目标行情", "fundamentals": "财务数据", "announcements": "公告与事件"}
+RESEARCH_OUTPUT_SECTIONS = {
+    "deep": ["投资论点与反面论点", "经营与财务事实", "估值区间与关键假设", "首笔／加仓／暂停条件"],
+    "buy-check": ["六关 Checklist", "财务与估值核验", "安全边际", "首笔结论或拒绝理由"],
+    "industry": ["产业链与逻辑链", "供需验证", "受益环节与标的", "风险与待验证假设"],
+    "earnings": ["业绩事实", "与预期／历史对比", "投资论点变化", "下一次验证点"],
+    "news": ["事件时间线", "股价异动归因", "论文是否重审", "待核验信息"],
+    "management": ["管理层履历与激励", "资本配置记录", "治理风险", "结论"],
+    "quality": ["质量筛查项", "淘汰项", "待补证据", "筛查结论"],
+    "thesis": ["原论点", "新增证据", "反证与风险", "持有／暂停条件"],
+    "dividend-bank": ["分红可持续性", "资产质量与资本充足", "估值与股息率", "仓位纪律"],
 }
 
 
@@ -207,7 +226,149 @@ def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
     return sorted(records, key=lambda item: item.get("created_at", ""), reverse=True)
 
 
-def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "") -> dict[str, Any]:
+def target_symbol(market: str, target: str) -> str:
+    match = re.search(r"\b\d{6}\b", target) if market == "a-share" else re.search(r"\b[A-Za-z][A-Za-z0-9.^-]{0,19}\b", target)
+    return match.group(0).upper() if match else ""
+
+
+def execution_profile() -> dict[str, Any]:
+    global EXECUTION_PROFILE_CACHE, EXECUTION_PROFILE_CHECKED_AT
+    if EXECUTION_PROFILE_CACHE and time.monotonic() - EXECUTION_PROFILE_CHECKED_AT < 60:
+        return dict(EXECUTION_PROFILE_CACHE)
+    executable = shutil.which("codex")
+    version = "未检测到"
+    if executable:
+        try:
+            version = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=3, check=False).stdout.strip() or "版本未知"
+        except OSError:
+            version = "版本读取失败"
+    openbb_cli = shutil.which("openbb")
+    openbb_python = False
+    if not openbb_cli:
+        try:
+            openbb_python = subprocess.run(
+                [shutil.which("python3") or "python3", "-c", "import openbb"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            ).returncode == 0
+        except OSError:
+            openbb_python = False
+    profile = {
+        "runner": "codex exec",
+        "codex_found": bool(executable),
+        "codex_version": version,
+        "model": "CLI 默认模型（与桌面会话可不同）",
+        "sandbox": "CLI 默认沙箱（网页任务不继承桌面会话工具）",
+        "openbb_found": bool(openbb_cli or openbb_python),
+        "openbb_adapter": "已检测到本地运行时，尚未作为本次冻结数据的事实源" if (openbb_cli or openbb_python) else "未检测到；当前使用公开数据适配器",
+        "source_policy": "只引用冻结数据包中标为 ready/partial 的来源；partial 必须标注单源局限。",
+    }
+    EXECUTION_PROFILE_CACHE = profile
+    EXECUTION_PROFILE_CHECKED_AT = time.monotonic()
+    return dict(profile)
+
+
+def eastmoney_fundamentals(symbol: str) -> dict[str, Any]:
+    suffix = "SH" if symbol.startswith(("5", "6", "9")) else "SZ"
+    query = urlencode({
+        "reportName": "RPT_F10_FINANCE_MAINFINADATA",
+        "columns": "ALL",
+        "filter": f'(SECUCODE="{symbol}.{suffix}")',
+        "pageNumber": "1",
+        "pageSize": "1",
+        "sortTypes": "-1",
+        "sortColumns": "REPORT_DATE",
+        "source": "HSF10",
+        "client": "PC",
+    })
+    request = Request(f"https://datacenter-web.eastmoney.com/api/data/v1/get?{query}", headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"})
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    rows = payload.get("result", {}).get("data", [])
+    if not rows:
+        raise ValueError("东方财富未返回财务数据")
+    row = rows[0]
+    fields = {key: row.get(key) for key in ("REPORT_DATE", "REPORT_TYPE", "NOTICE_DATE", "TOTAL_OPERATE_INCOME", "PARENT_NETPROFIT", "NETCASH_OPERATE", "WEIGHTAVG_ROE", "EPSJB", "BPS", "TOTAL_SHARES", "TOTAL_ASSETS", "TOTAL_LIABILITIES")}
+    return {"provider": "eastmoney", "fetched_at": now(), "data": fields, "raw_fields": row}
+
+
+def eastmoney_announcements(symbol: str) -> dict[str, Any]:
+    query = urlencode({"sr": "-1", "page_size": "5", "page_index": "1", "ann_type": "A", "stock_list": symbol})
+    request = Request(f"https://np-anotice-stock.eastmoney.com/api/security/ann?{query}", headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"})
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    rows = payload.get("data", {}).get("list", [])
+    return {
+        "provider": "eastmoney",
+        "fetched_at": now(),
+        "items": [{"title": row.get("title"), "notice_date": row.get("notice_date"), "display_time": row.get("display_time"), "art_code": row.get("art_code")} for row in rows],
+    }
+
+
+def prepare_research_data(paths: dict[str, Path], market: str, target: str, research_mode: str) -> dict[str, Any]:
+    """Fetch a minimal, source-labelled data bundle before an immutable research run."""
+    mode = RESEARCH_MODES[research_mode]
+    symbol = target_symbol(market, target)
+    current_market = get_market_data(paths, market)
+    bundle: dict[str, Any] = {
+        "schema": "investment-os/research-data-v1",
+        "id": uuid.uuid4().hex[:12],
+        "prepared_at": now(),
+        "market": market,
+        "target": target,
+        "symbol": symbol,
+        "research_mode": research_mode,
+        "required_data": mode["required_data"],
+        "market_context": current_market.get("last_quote_refresh") or {},
+        "sources": {},
+        "errors": [],
+    }
+    if "market_context" in mode["required_data"]:
+        bundle["sources"]["market_context"] = {"status": "ready" if bundle["market_context"] else "missing", "provider": (bundle["market_context"] or {}).get("provider")}
+    if symbol and "quote" in mode["required_data"]:
+        try:
+            snapshot = fetch_a_share_market([symbol]) if market == "a-share" else fetch_us_market([symbol])
+            bundle["quote"] = snapshot.get("quotes", {}).get(symbol)
+            bundle["sources"]["quote"] = {"status": "ready" if bundle["quote"] else "missing", "provider": bundle["quote"].get("provider") if bundle["quote"] else None, "fetched_at": snapshot.get("fetched_at")}
+        except Exception as exc:  # noqa: BLE001
+            bundle["sources"]["quote"] = {"status": "error", "error": str(exc)}
+            bundle["errors"].append(f"目标行情：{exc}")
+    if market == "a-share" and symbol and "fundamentals" in mode["required_data"]:
+        try:
+            bundle["fundamentals"] = eastmoney_fundamentals(symbol)
+            bundle["fundamentals"]["cross_validation"] = {"status": "partial", "required_secondary_source": "cninfo", "note": "已准备东方财富财务摘要；巨潮资讯原文仍需在执行中交叉核验。"}
+            bundle["sources"]["fundamentals"] = {"status": "partial", "provider": "eastmoney", "fetched_at": bundle["fundamentals"]["fetched_at"]}
+        except Exception as exc:  # noqa: BLE001
+            bundle["sources"]["fundamentals"] = {"status": "error", "error": str(exc)}
+            bundle["errors"].append(f"财务数据：{exc}")
+    if market == "a-share" and symbol and "announcements" in mode["required_data"]:
+        try:
+            bundle["announcements"] = eastmoney_announcements(symbol)
+            bundle["sources"]["announcements"] = {"status": "ready", "provider": "eastmoney", "fetched_at": bundle["announcements"]["fetched_at"]}
+        except Exception as exc:  # noqa: BLE001
+            bundle["sources"]["announcements"] = {"status": "error", "error": str(exc)}
+            bundle["errors"].append(f"公告与事件：{exc}")
+    for requirement in mode["required_data"]:
+        bundle["sources"].setdefault(requirement, {"status": "missing", "note": "该市场的数据适配器尚未接入"})
+    bundle["readiness"] = {
+        requirement: bundle["sources"][requirement].get("status") in {"ready", "partial"}
+        for requirement in mode["required_data"]
+    }
+    bundle_path = paths["market_data"] / market / today() / "research" / f"{bundle['id']}.json"
+    bundle["file"] = str(bundle_path.relative_to(paths["root"]))
+    with WRITE_LOCK:
+        write_json(bundle_path, bundle)
+    return bundle
+
+
+def load_research_bundle(paths: dict[str, Path], bundle_id: str) -> dict[str, Any] | None:
+    if not re.fullmatch(r"[a-f0-9]{12}", bundle_id):
+        return None
+    matches = list(paths["market_data"].glob(f"*/*/research/{bundle_id}.json"))
+    return read_json(matches[0], None) if len(matches) == 1 else None
+
+
+def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "", research_bundle_id: str = "") -> dict[str, Any]:
     """Describe exactly what the next analysis will freeze without writing anything."""
     if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
         raise ValueError("任务类型或市场不支持")
@@ -219,11 +380,21 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
     if analysis_type == "research" and mode and mode.get("a_share_only") and market != "a-share":
         raise ValueError(f"{mode['label']}仅支持 A 股")
     data = get_market_data(paths, market)
+    research_bundle = load_research_bundle(paths, research_bundle_id) if analysis_type == "research" and research_bundle_id else None
     refresh_before_freeze = (market == "a-share" and analysis_type == "close-review") or (market == "us" and analysis_type == "morning")
     warnings: list[str] = []
     errors: list[str] = []
     if analysis_type == "research" and not target:
         errors.append(f"{mode['label'] if mode else '单股深度研究'}需要填写目标。")
+    if analysis_type == "research" and mode and mode["required_data"]:
+        if not research_bundle:
+            errors.append("请先准备并冻结本次研究数据包。")
+        else:
+            for requirement in mode["required_data"]:
+                if not research_bundle.get("readiness", {}).get(requirement):
+                    errors.append(f"研究数据包缺少{RESEARCH_DATA_LABELS[requirement]}，请重新准备或更换数据源。")
+            if research_bundle.get("market") != market or research_bundle.get("target") != target or research_bundle.get("research_mode") != mode_key:
+                errors.append("研究数据包与当前市场、目标或研究方式不一致，请重新准备。")
     if not data["positions"] and not data["watchlist"]:
         warnings.append("当前市场没有持仓或观察池；报告将只包含你填写的目标和备注。")
     if not data.get("last_quote_refresh") and not refresh_before_freeze:
@@ -269,6 +440,9 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "analysis_type": analysis_type,
         "research_mode": mode_key if analysis_type == "research" else "",
         "research_mode_label": mode["label"] if analysis_type == "research" and mode else "",
+        "execution_profile": execution_profile(),
+        "research_data": research_bundle,
+        "research_data_required": mode["required_data"] if analysis_type == "research" and mode else [],
         "target": target,
         "positions_count": len(data["positions"]),
         "watchlist_count": len(data["watchlist"]),
@@ -756,9 +930,12 @@ def create_prompt(record: dict[str, Any], context_file: Path) -> str:
     research_instruction = ""
     if record["analysis_type"] == "research":
         supporting = "、".join(f"${name}" for name in mode.get("supporting_skills", []))
+        sections = "、".join(RESEARCH_OUTPUT_SECTIONS.get(str(record.get("research_mode", "deep")), RESEARCH_OUTPUT_SECTIONS["deep"]))
         research_instruction = f"""
 本次研究方式：{mode['label']}。
 必须先读取并严格遵循 `${mode['primary_skill']}`。{f'可按需要补充 {supporting}，但不要用泛化模板替代主 Skill。' if supporting else ''}
+冻结快照中的 `research_data` 是本次准备好的目标行情、财务／公告摘要及来源状态；只能把其中明确标为 ready/partial 的数据作为可引用事实。partial 表示仅有单源，必须标注并不得当作双源交叉验证完成。
+输出必须包含：来源与数据状态表；{sections}；数据缺口与下一步验证。
 """
     return f"""你是本机投资工作台的分析执行器。请使用当前已安装、最适合任务的投资研究 Skills；优先使用 portfolio-intelligence-hub，并按需要调用其子 Skills。
 
@@ -776,6 +953,67 @@ def create_prompt(record: dict[str, Any], context_file: Path) -> str:
 """
 
 
+def classify_execution_error(message: str, execution_status: str = "") -> dict[str, str]:
+    text = (message or "").lower()
+    if execution_status == "timed_out" or "15 分钟" in message:
+        return {"code": "timeout", "label": "执行超时", "next_step": "检查事件流后，可从同一冻结输入安全重试。"}
+    if "未找到 codex" in message or "codex command" in text:
+        return {"code": "codex-unavailable", "label": "Codex CLI 不可用", "next_step": "确认 Codex CLI 已安装、已登录，并重启本机服务。"}
+    if "research data" in text or "研究数据包" in message:
+        return {"code": "research-data", "label": "研究数据不完整", "next_step": "重新准备研究数据包，并核对来源状态。"}
+    if execution_status == "failed":
+        return {"code": "cli-failed", "label": "Codex CLI 执行失败", "next_step": "打开标准错误和事件流定位 Skill 或运行环境错误，然后重试。"}
+    return {"code": "none", "label": "无", "next_step": "—"}
+
+
+def queue_position() -> int:
+    return ANALYSIS_QUEUE.qsize()
+
+
+def enqueue_analysis(paths: dict[str, Path], run_dir: Path) -> None:
+    ANALYSIS_QUEUE.put((paths, run_dir))
+
+
+def analysis_worker() -> None:
+    """Run exactly one Codex process at a time, preserving local CPU and logs."""
+    while True:
+        paths, run_dir = ANALYSIS_QUEUE.get()
+        try:
+            record = read_json(run_dir / "record.json", {})
+            if isinstance(record, dict) and record.get("status") == "queued":
+                execute_analysis(paths, run_dir, record)
+        finally:
+            ANALYSIS_QUEUE.task_done()
+
+
+def start_analysis_worker() -> None:
+    global ANALYSIS_WORKER_STARTED
+    with ANALYSIS_WORKER_LOCK:
+        if ANALYSIS_WORKER_STARTED:
+            return
+        threading.Thread(target=analysis_worker, name="investment-os-analysis-worker", daemon=True).start()
+        ANALYSIS_WORKER_STARTED = True
+
+
+def recover_pending_analyses(paths: dict[str, Path]) -> None:
+    """A CLI child cannot survive a server restart; queued inputs can safely resume."""
+    for record in list_analyses(paths):
+        run_dir = analysis_path(paths, str(record.get("id", "")))
+        if not run_dir:
+            continue
+        if record.get("status") == "running":
+            record.update({
+                "status": "failed",
+                "completed_at": now(),
+                "status_detail": "本机服务重启时任务仍在运行；CLI 子进程已中止，可使用同一冻结输入重试。",
+                "error_summary": classify_execution_error("服务重启导致运行中断", "failed"),
+            })
+            with WRITE_LOCK:
+                write_json(run_dir / "record.json", record)
+        elif record.get("status") == "queued":
+            enqueue_analysis(paths, run_dir)
+
+
 def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, Any]) -> None:
     record_path = run_dir / "record.json"
     result_path = run_dir / "result.md"
@@ -785,6 +1023,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     events_path = run_dir / "codex-events.jsonl"
     stdout_path = run_dir / "stdout.log"
     stderr_path = run_dir / "stderr.log"
+    result_meta_path = run_dir / "result-meta.json"
     record["status"] = "running"
     record["started_at"] = now()
     record["status_detail"] = "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
@@ -792,29 +1031,17 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         write_json(record_path, record)
 
     executable = shutil.which("codex")
-    if not executable:
-        record.update({"status": "blocked", "completed_at": now(), "status_detail": "未找到 codex 命令；请安装并登录 Codex CLI 后重试。"})
-        with WRITE_LOCK:
-            write_json(record_path, record)
-        return
-
     prompt = create_prompt(record, context_path)
-    command = [
-        executable,
-        "exec",
-        "--json",
-        "--skip-git-repo-check",
-        "--cd",
-        str(paths["root"]),
-        "--output-last-message",
-        str(result_path),
-        prompt,
+    command = [] if not executable else [
+        executable, "exec", "--json", "--skip-git-repo-check", "--cd", str(paths["root"]),
+        "--output-last-message", str(result_path), prompt,
     ]
     execution = {
         "schema": "investment-os/codex-execution-v1",
         "started_at": record["started_at"],
         "status": "running",
         "command": [str(part) for part in command[:-1]],
+        "profile": record.get("execution_profile", execution_profile()),
         "prompt_file": prompt_path.name,
         "event_file": events_path.name,
         "stdout_file": stdout_path.name,
@@ -825,6 +1052,8 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         prompt_path.write_text(prompt + "\n", encoding="utf-8")
         write_json(execution_path, execution)
     try:
+        if not executable:
+            raise FileNotFoundError("未找到 codex 命令；请安装并登录 Codex CLI 后重试。")
         completed = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
         events_path.write_text(completed.stdout or "", encoding="utf-8")
         stdout_path.write_text(completed.stdout or "", encoding="utf-8")
@@ -844,6 +1073,10 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         stderr_path.write_text(timeout_stderr, encoding="utf-8")
         execution.update({"status": "timed_out", "exit_code": None})
         record.update({"status": "failed", "completed_at": now(), "status_detail": "Codex 分析在 15 分钟内未完成，可从记录详情重试。"})
+    except FileNotFoundError as exc:
+        stderr_path.write_text(str(exc), encoding="utf-8")
+        execution.update({"status": "blocked", "error": str(exc)})
+        record.update({"status": "blocked", "completed_at": now(), "status_detail": str(exc)})
     except Exception as exc:  # noqa: BLE001
         if not stderr_path.exists():
             stderr_path.write_text(str(exc), encoding="utf-8")
@@ -851,8 +1084,24 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         record.update({"status": "failed", "completed_at": now(), "status_detail": str(exc)})
     finally:
         execution.update({"completed_at": now(), "duration_seconds": round(time.monotonic() - started, 2)})
+        error_summary = classify_execution_error(str(record.get("status_detail", "")), str(execution.get("status", "")))
+        record["error_summary"] = error_summary
+        result_meta = {
+            "schema": "investment-os/result-meta-v1",
+            "run_id": record.get("id"),
+            "outcome": record.get("status"),
+            "research_mode": record.get("research_mode"),
+            "primary_skill": RESEARCH_MODES.get(str(record.get("research_mode", "deep")), RESEARCH_MODES["deep"])["primary_skill"],
+            "execution_profile": record.get("execution_profile", execution_profile()),
+            "research_bundle_id": record.get("research_bundle_id", ""),
+            "research_sources": read_json(context_path, {}).get("research_data", {}).get("sources", {}),
+            "error_summary": error_summary,
+            "result_file": record.get("result_file"),
+            "created_at": now(),
+        }
         with WRITE_LOCK:
             write_json(execution_path, execution)
+            write_json(result_meta_path, result_meta)
             write_json(record_path, record)
 
 
@@ -942,7 +1191,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         query = parse_qs(parsed.query)
         try:
             if parsed.path == "/api/health":
-                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "time": now()})
+                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "queue_depth": queue_position(), "time": now()})
                 return
             if parsed.path == "/api/dashboard":
                 markets = {market: get_market_data(self.paths, market) for market in ("a-share", "us")}
@@ -959,6 +1208,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                         },
                         "recent_analyses": list_analyses(self.paths)[:8],
                         "codex_found": bool(shutil.which("codex")),
+                        "queue_depth": queue_position(),
                         "updated_at": now(),
                     }
                 )
@@ -981,7 +1231,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "日志路径不正确"}, HTTPStatus.NOT_FOUND)
                     return
                 run_dir = analysis_path(self.paths, parts[3])
-                allowed = {"prompt.md", "execution.json", "codex-events.jsonl", "stdout.log", "stderr.log"}
+                allowed = {"context.json", "prompt.md", "execution.json", "result-meta.json", "codex-events.jsonl", "stdout.log", "stderr.log"}
                 filename = parts[5]
                 if not run_dir or filename not in allowed or not (run_dir / filename).is_file():
                     self.send_json({"error": "该运行暂无此日志"}, HTTPStatus.NOT_FOUND)
@@ -1014,8 +1264,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 result_path = resolve_report_file(run_dir)
                 is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
                 result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else "HTML 报告已生成，可点击“预览报告”查看当前内容。"
-                log_names = [name for name in ("prompt.md", "execution.json", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
-                self.send_json({"record": read_json(run_dir / "record.json", {}), "result": result, "has_result": bool(result_path), "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "logs": log_names})
+                log_names = [name for name in ("context.json", "prompt.md", "execution.json", "result-meta.json", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
+                context = read_json(run_dir / "context.json", {})
+                self.send_json({"record": read_json(run_dir / "record.json", {}), "result": result, "has_result": bool(result_path), "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
                 return
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -1141,9 +1392,62 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     append_transaction(self.paths, trade)
                 self.send_json({"ok": True, "trade": trade, "position": updated})
                 return
+            if self.path.startswith("/api/analyses/") and self.path.endswith("/cancel"):
+                analysis_id = self.path.rsplit("/", 2)[-2]
+                run_dir = analysis_path(self.paths, analysis_id)
+                if not run_dir:
+                    raise ValueError("未找到分析记录")
+                with WRITE_LOCK:
+                    record = read_json(run_dir / "record.json", {})
+                    if record.get("status") != "queued":
+                        raise ValueError("只能取消尚未开始的排队任务；运行中的 Codex 任务请等待结束后查看日志。")
+                    record.update({"status": "cancelled", "cancelled_at": now(), "status_detail": "任务已在队列中取消；冻结输入保留，未调用 Codex。"})
+                    write_json(run_dir / "record.json", record)
+                self.send_json({"ok": True, "record": record})
+                return
+            if self.path.startswith("/api/analyses/") and self.path.endswith("/retry"):
+                analysis_id = self.path.rsplit("/", 2)[-2]
+                source_dir = analysis_path(self.paths, analysis_id)
+                if not source_dir:
+                    raise ValueError("未找到分析记录")
+                source_record = read_json(source_dir / "record.json", {})
+                if source_record.get("status") not in {"failed", "blocked"}:
+                    raise ValueError("仅失败或待处理的任务可以重试")
+                retry_count = int(source_record.get("retry_count", 0))
+                if retry_count >= 1:
+                    raise ValueError("为避免重复消耗，单条冻结输入最多安全重试一次")
+                source_context = read_json(source_dir / "context.json", {})
+                if not source_context:
+                    raise ValueError("该任务缺少冻结输入，无法安全重试")
+                run_id = uuid.uuid4().hex[:12]
+                run_dir = self.paths["analyses"] / today() / run_id
+                run_dir.mkdir(parents=True, exist_ok=False)
+                record = {
+                    **{key: source_record.get(key, "") for key in ("market", "analysis_type", "research_mode", "research_mode_label", "research_bundle_id", "target", "notes")},
+                    "id": run_id,
+                    "created_at": now(),
+                    "queued_at": now(),
+                    "status": "queued",
+                    "status_detail": f"正在使用 {analysis_id} 的冻结输入重试，等待本机 Codex 执行。",
+                    "retry_of": analysis_id,
+                    "retry_count": retry_count + 1,
+                    "execution_profile": execution_profile(),
+                }
+                retry_context = {**source_context, "request": record, "retried_at": now(), "source_run_id": analysis_id}
+                source_record["retry_count"] = retry_count + 1
+                source_record["retried_by"] = run_id
+                with WRITE_LOCK:
+                    write_json(source_dir / "record.json", source_record)
+                    write_json(run_dir / "record.json", record)
+                    write_json(run_dir / "context.json", retry_context)
+                enqueue_analysis(self.paths, run_dir)
+                self.send_json({"ok": True, "record": record}, HTTPStatus.ACCEPTED)
+                return
             if self.path == "/api/analysis-preflight":
                 market = str(body.get("market", "a-share"))
                 analysis_type = str(body.get("analysis_type", "morning"))
+                research_mode = str(body.get("research_mode", ""))
+                research_bundle_id = str(body.get("research_bundle_id", ""))
                 refreshed = False
                 if body.get("refresh_quotes"):
                     if market == "a-share" and analysis_type in {"close-review", "research"}:
@@ -1152,16 +1456,27 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     if market == "us" and analysis_type in {"morning", "research"}:
                         refresh_us_market_indexes(self.paths)
                         refreshed = True
+                if body.get("prepare_research_data"):
+                    mode = RESEARCH_MODES.get(research_mode or "deep")
+                    if analysis_type != "research" or market not in {"a-share", "us"} or not mode:
+                        raise ValueError("仅支持为有效的研究任务准备数据")
+                    if mode.get("a_share_only") and market != "a-share":
+                        raise ValueError(f"{mode['label']}仅支持 A 股")
+                    prepared = prepare_research_data(self.paths, market, str(body.get("target", "")), research_mode or "deep")
+                    research_bundle_id = prepared["id"]
                 preflight = analysis_preflight(
                     self.paths,
                     market,
                     analysis_type,
                     str(body.get("target", "")),
-                    str(body.get("research_mode", "")),
+                    research_mode,
+                    research_bundle_id,
                 )
                 if refreshed:
                     preflight["quotes_refreshed"] = True
                     preflight["refresh_before_freeze"] = False
+                if body.get("prepare_research_data"):
+                    preflight["research_data_prepared"] = True
                 self.send_json(preflight)
                 return
             if self.path == "/api/analyze":
@@ -1169,7 +1484,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 analysis_type = body.get("analysis_type", "morning")
                 target = str(body.get("target", "")).strip()
                 research_mode = str(body.get("research_mode", ""))
-                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode)
+                research_bundle_id = str(body.get("research_bundle_id", ""))
+                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode, research_bundle_id)
                 if not preflight["can_start"]:
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
@@ -1193,17 +1509,20 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "analysis_type": analysis_type,
                     "research_mode": preflight["research_mode"],
                     "research_mode_label": preflight["research_mode_label"],
+                    "research_bundle_id": research_bundle_id if analysis_type == "research" else "",
+                    "execution_profile": preflight["execution_profile"],
                     "target": target,
                     "notes": str(body.get("notes", "")).strip(),
                     "created_at": now(),
+                    "queued_at": now(),
                     "status": "queued",
-                    "status_detail": "正在冻结输入快照，等待本机 Codex 执行。",
+                    "status_detail": f"输入快照已冻结，正在队列中等待本机 Codex 执行（当前前方约 {queue_position()} 项）。",
                 }
-                context = {"schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record, "market_data": get_market_data(self.paths, market)}
+                context = {"schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record, "market_data": get_market_data(self.paths, market), "research_data": preflight["research_data"]}
                 with WRITE_LOCK:
                     write_json(run_dir / "record.json", record)
                     write_json(run_dir / "context.json", context)
-                threading.Thread(target=execute_analysis, args=(self.paths, run_dir, record), daemon=True).start()
+                enqueue_analysis(self.paths, run_dir)
                 self.send_json({"ok": True, "record": record, "quote_refresh": quote_refresh}, HTTPStatus.ACCEPTED)
                 return
             self.send_json({"error": "未知接口"}, HTTPStatus.NOT_FOUND)
@@ -1221,6 +1540,8 @@ def main() -> None:
     args = parser.parse_args()
     workspace = args.workspace.expanduser().resolve()
     ensure_workspace(workspace)
+    start_analysis_worker()
+    recover_pending_analyses(workspace_paths(workspace))
     server = ThreadingHTTPServer((args.host, args.port), lambda *handler_args, **kwargs: InvestmentHandler(*handler_args, directory=str(APP_ROOT), **kwargs))
     server.paths = workspace_paths(workspace)  # type: ignore[attr-defined]
     print(f"Investment OS is running at http://{args.host}:{args.port}")

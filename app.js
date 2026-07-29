@@ -7,7 +7,7 @@ if (window.location.protocol === "file:") {
 const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
-const statusLabel = { queued: "等待分析", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理" };
+const statusLabel = { queued: "排队中", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理", cancelled: "已取消" };
 const researchModes = {
   deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: "例如：600350 / 山东高速", searchable: true },
   "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: "例如：601398 / 工商银行", searchable: true },
@@ -363,18 +363,51 @@ function preflightFacts(preflight) {
   const detailsLabel = preflight.quotes_refreshed ? "查看刚刚获取、将被冻结的行情明细" : preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再刷新）" : "查看将被冻结的行情明细";
   const detailState = preflight.quotes_refreshed ? " · 确认后不再重复抓取" : preflight.refresh_before_freeze ? " · 最终冻结前将重新抓取" : "";
   const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(quote?.provider || "—")} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${detailState}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
-  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
+  const researchBundle = preflight.research_data;
+  const researchData = preflight.analysis_type === "research" ? researchDataFacts(researchBundle, preflight.research_data_required || []) : "";
+  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${researchData}${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
+}
+
+function researchDataFacts(bundle, requirements) {
+  const labels = { market_context: "市场快照", quote: "目标行情", fundamentals: "财务数据", announcements: "公告与事件" };
+  if (!bundle) return `<section class="research-readiness missing"><div><p class="kicker">RESEARCH DATA</p><h3>尚未准备研究数据</h3><p>会刷新当前市场快照，并将目标行情、财务数据和公告事件以带来源的文件冻结在本机。</p></div></section>`;
+  const source = bundle.sources || {};
+  const items = requirements.map((key) => {
+    const item = source[key] || {};
+    const status = item.status || "missing";
+    const copy = status === "ready" ? "已就绪" : status === "partial" ? "单源可用" : status === "error" ? "获取失败" : "缺失";
+    return `<li class="${status}"><b>${labels[key] || key}</b><span>${copy}${item.provider ? ` · ${escapeHtml(item.provider)}` : ""}</span></li>`;
+  }).join("");
+  const gaps = (bundle.errors || []).length ? `<p class="research-data-gaps">${escapeHtml(bundle.errors.join("；"))}</p>` : "";
+  return `<section class="research-readiness"><div><p class="kicker">RESEARCH DATA</p><h3>研究数据包已冻结 <code>${escapeHtml(bundle.id || "—")}</code></h3><p>${escapeHtml(bundle.file || "保存在 market-data/ 下")}${bundle.prepared_at ? ` · ${escapeHtml(bundle.prepared_at)}` : ""}</p></div><ul>${items}</ul>${gaps}</section>`;
 }
 
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
-  const frozenNote = preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
+  const frozenNote = payload.analysis_type === "research" && preflight.research_data ? "研究数据包与组合、观察池会在确认后一起写入不可覆盖的输入快照；报告只能引用包内明确标注为可用的数据。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
   const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
   const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
-  const refreshButton = payload.analysis_type === "research" && !preflight.quotes_refreshed ? `<button id="refresh-preflight-quotes" class="outline-button">刷新最新行情</button>` : "";
-  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button>${refreshButton}<button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
+  const prepareButton = payload.analysis_type === "research" ? `<button id="prepare-research-data" class="outline-button">${preflight.research_data ? "刷新并更新研究数据" : "准备研究数据"}</button>` : "";
+  const refreshButton = payload.analysis_type !== "research" && !preflight.quotes_refreshed ? `<button id="refresh-preflight-quotes" class="outline-button">刷新最新行情</button>` : "";
+  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button>${prepareButton}${refreshButton}<button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
   $("#refresh-preflight-quotes")?.addEventListener("click", () => refreshPreflightQuotes(payload));
+  $("#prepare-research-data")?.addEventListener("click", () => prepareResearchData(payload));
   $("#confirm-analysis")?.addEventListener("click", () => runAnalysis(payload));
+}
+
+async function prepareResearchData(payload) {
+  if (!payload.target) { toast("请先返回填写研究目标"); return; }
+  const button = $("#prepare-research-data");
+  if (button) { button.disabled = true; button.textContent = "正在刷新并准备…"; }
+  try {
+    const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: true, prepare_research_data: true }) });
+    payload.research_bundle_id = preflight.research_data?.id || "";
+    if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
+    showPreflight(payload, preflight);
+  } catch (error) {
+    toast(`研究数据准备失败：${error.message}`);
+    if (button) { button.disabled = false; button.textContent = "准备研究数据"; }
+  }
 }
 
 async function refreshPreflightQuotes(payload) {
@@ -414,7 +447,7 @@ async function runAnalysis(payload) {
     closeModal();
     state.analyses.unshift(result.record);
     const indexCount = Object.keys(result.quote_refresh?.indexes || {}).length;
-    toast(result.quote_refresh ? `已刷新 ${indexCount} 个大盘指数并冻结快照，任务已交给本机 Codex` : "已冻结快照，任务已交给本机 Codex");
+    toast(result.quote_refresh ? `已刷新 ${indexCount} 个大盘指数并冻结快照，任务已进入本机队列` : "已冻结快照，任务已进入本机队列");
     renderLiveAnalyses();
     setTimeout(loadAll, 1200);
   } catch (error) { toast(error.message); }
@@ -444,14 +477,42 @@ async function showAnalysis(id) {
     const record = data.record;
     const openFile = data.has_result ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">${record.status === "completed" ? "打开归档报告" : "预览已生成报告"} ↗</a>` : "";
     const execution = data.execution || {};
+    const resultMeta = data.result_meta || {};
+    const researchData = data.research_data || {};
     const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : "运行中或旧记录";
-    const logLabels = { "prompt.md": "实际提示词", "execution.json": "执行摘要", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
+    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "结果元数据", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
     const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
-    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 调用历史 <span>${escapeHtml(execution.status || "已归档")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于调用历史功能之前，未保存 CLI 原始日志。</p>`;
+    const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
+    const sources = resultMeta.research_sources || researchData.sources || {};
+    const sourceSummary = Object.entries(sources).map(([key, item]) => `<span>${escapeHtml(key)}：${escapeHtml(item.status || "missing")}${item.provider ? ` · ${escapeHtml(item.provider)}` : ""}</span>`).join("");
+    const errorSummary = resultMeta.error_summary || record.error_summary || {};
+    const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
+    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 调用历史 <span>${escapeHtml(execution.status || "已归档")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于调用历史功能之前，未保存 CLI 原始日志。</p>`;
+    const taskActions = record.status === "queued" ? `<div class="task-actions"><button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button></div>` : ["failed", "blocked"].includes(record.status) ? `<div class="task-actions"><button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button></div>` : "";
     const liveNote = record.status === "running" ? "分析仍在进行中；以下为当前可用内容。" : "";
     const content = data.has_result ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告预览" src="/reports/${encodeURIComponent(record.id)}"></iframe>` : `<p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
-    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${executionPanel}${content}`;
+    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${taskActions}${executionPanel}${content}`;
+    $("[data-cancel-analysis]")?.addEventListener("click", () => cancelAnalysis(record.id));
+    $("[data-retry-analysis]")?.addEventListener("click", () => retryAnalysis(record.id));
     renderHistory();
+  } catch (error) { toast(error.message); }
+}
+
+async function cancelAnalysis(id) {
+  try {
+    await api(`/api/analyses/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" });
+    toast("任务已从队列取消；冻结输入保留在本机");
+    await loadAll();
+    await showAnalysis(id);
+  } catch (error) { toast(error.message); }
+}
+
+async function retryAnalysis(id) {
+  try {
+    const result = await api(`/api/analyses/${encodeURIComponent(id)}/retry`, { method: "POST", body: "{}" });
+    toast("已使用原冻结输入创建一次安全重试");
+    await loadAll();
+    await showAnalysis(result.record.id);
   } catch (error) { toast(error.message); }
 }
 
