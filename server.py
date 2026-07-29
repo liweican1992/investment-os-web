@@ -1085,12 +1085,13 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 market = str(body.get("market", "a-share"))
                 analysis_type = str(body.get("analysis_type", "morning"))
                 refreshed = False
-                if body.get("refresh_quotes") and market == "a-share" and analysis_type == "close-review":
-                    refresh_a_share_quotes(self.paths)
-                    refreshed = True
-                if body.get("refresh_quotes") and market == "us" and analysis_type == "morning":
-                    refresh_us_market_indexes(self.paths)
-                    refreshed = True
+                if body.get("refresh_quotes"):
+                    if market == "a-share" and analysis_type in {"close-review", "research"}:
+                        refresh_a_share_quotes(self.paths)
+                        refreshed = True
+                    if market == "us" and analysis_type in {"morning", "research"}:
+                        refresh_us_market_indexes(self.paths)
+                        refreshed = True
                 preflight = analysis_preflight(
                     self.paths,
                     market,
