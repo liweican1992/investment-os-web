@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Investment OS：将持仓、行情、Codex Skills 和投资纪律组织成可复核的本地工作流。" />
+  <title>Investment OS · 工作流说明</title>
+  <style>
+    :root { --ink:#13251f; --muted:#5e7069; --paper:#f6f2e9; --line:#d9d2c4; --leaf:#1f6b50; --mint:#d9eee2; --sun:#e5b642; --orange:#d87336; --night:#10251f; --serif:"Songti SC","Noto Serif CJK SC","STSong",serif; --sans:"PingFang SC","Noto Sans CJK SC","Hiragino Sans GB",sans-serif; }
+    * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; }
+    body { margin:0; color:var(--ink); background:var(--paper); font-family:var(--sans); line-height:1.6; }
+    body::before { content:""; position:fixed; inset:0; z-index:-1; opacity:.22; pointer-events:none; background-image:radial-gradient(#183d32 .55px,transparent .7px); background-size:7px 7px; mix-blend-mode:multiply; }
+    .shell { width:min(1180px,calc(100% - 40px)); margin:auto; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; padding:21px 0; border-bottom:1px solid var(--line); }
+    .brand { display:flex; gap:11px; align-items:center; font-weight:800; letter-spacing:.04em; }
+    .brand-mark { width:30px; height:30px; display:grid; place-items:center; color:var(--paper); background:var(--leaf); border-radius:50% 50% 50% 4px; transform:rotate(-18deg); font-size:14px; }
+    .topbar a { color:var(--muted); text-decoration:none; font-size:14px; }
+    .hero { display:grid; grid-template-columns:1.12fr .88fr; gap:56px; padding:76px 0 64px; align-items:end; }
+    .eyebrow { color:var(--leaf); font-size:12px; font-weight:800; letter-spacing:.18em; }
+    h1,h2,h3,p { margin-top:0; }
+    h1 { max-width:760px; margin:12px 0 23px; font:700 clamp(42px,6vw,78px)/1.08 var(--serif); letter-spacing:-.06em; }
+    .lede { max-width:660px; font-size:18px; color:var(--muted); }
+    .hero-note { padding:26px; border:1px solid #749283; background:#e9f0e9; box-shadow:10px 10px 0 #c9d8cd; }
+    .hero-note strong { display:block; margin-bottom:6px; font-size:16px; }
+    .hero-note p { margin:0; color:#456458; }
+    .pills { display:flex; flex-wrap:wrap; gap:9px; margin-top:25px; }
+    .pill { border:1px solid #b8c5bb; border-radius:999px; padding:5px 12px; color:#426052; font-size:13px; background:#f8f8f2; }
+    .rule { height:4px; background:linear-gradient(90deg,var(--leaf) 0 36%,var(--sun) 36% 58%,var(--orange) 58% 75%,var(--ink) 75%); }
+    section { padding:78px 0; }
+    .section-head { display:grid; grid-template-columns:200px 1fr; gap:25px; margin-bottom:34px; }
+    .section-head h2 { margin:0; font:700 clamp(29px,3vw,44px)/1.18 var(--serif); letter-spacing:-.04em; }
+    .section-head p { max-width:650px; margin:5px 0 0; color:var(--muted); }
+    .principles { display:grid; grid-template-columns:repeat(4,1fr); border-top:1px solid var(--line); border-left:1px solid var(--line); }
+    .principle { min-height:196px; padding:23px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); background:rgba(255,255,255,.26); }
+    .principle:nth-child(2n) { background:#e9f0e9; } .principle:nth-child(3) { background:#f4e5b7; }
+    .principle .num { color:var(--orange); font:700 13px/1 ui-monospace,monospace; letter-spacing:.08em; }
+    .principle h3 { margin:35px 0 7px; font:700 21px/1.2 var(--serif); }
+    .principle p { margin:0; color:var(--muted); font-size:14px; }
+    .flow { display:grid; grid-template-columns:repeat(6,1fr); gap:0; border:1px solid var(--line); background:#fffdf7; }
+    .step { position:relative; min-height:260px; padding:22px 17px; border-right:1px solid var(--line); }
+    .step:last-child { border:0; background:var(--night); color:#eef6ef; }
+    .step:not(:last-child)::after { content:"→"; position:absolute; right:-12px; top:13px; z-index:2; width:24px; height:24px; display:grid; place-items:center; color:var(--paper); background:var(--leaf); border-radius:50%; font-weight:700; }
+    .step .step-no { color:var(--orange); font:700 12px ui-monospace,monospace; }
+    .step:last-child .step-no { color:var(--sun); }
+    .step h3 { margin:48px 0 8px; font:700 20px/1.2 var(--serif); }
+    .step p { margin:0; font-size:13px; color:var(--muted); } .step:last-child p { color:#b9d0c0; }
+    .step em { display:block; margin-top:22px; font-size:12px; font-style:normal; color:#698278; }
+    .workspaces { display:grid; grid-template-columns:1.1fr .9fr; gap:24px; }
+    .tree { padding:30px; color:#e9f0e9; background:var(--night); overflow:auto; font:14px/1.8 ui-monospace,"SFMono-Regular",monospace; white-space:pre; }
+    .tree b { color:var(--sun); font-weight:500; } .tree i { color:#90bba8; font-style:normal; }
+    .fact-card { padding:32px; background:#d9eee2; border:1px solid #b6d1c1; }
+    .fact-card h3 { margin:0 0 19px; font:700 30px/1.15 var(--serif); }
+    .fact-card dl { margin:0; border-top:1px solid #a5c3b1; }
+    .fact-card div { display:grid; grid-template-columns:120px 1fr; gap:10px; padding:13px 0; border-bottom:1px solid #a5c3b1; }
+    .fact-card dt { color:#386050; font-size:13px; } .fact-card dd { margin:0; font-size:14px; }
+    .modes { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
+    .mode { min-height:308px; padding:27px; border:1px solid var(--line); background:#fffdf7; display:flex; flex-direction:column; }
+    .mode:nth-child(2) { background:#e9f0e9; } .mode:nth-child(3) { background:#f8e9cb; }
+    .mode .icon { font:700 32px/1 var(--serif); color:var(--leaf); } .mode:nth-child(3) .icon { color:var(--orange); }
+    .mode h3 { margin:42px 0 10px; font:700 27px/1.15 var(--serif); }
+    .mode p { color:var(--muted); font-size:14px; }
+    .mode ul { margin:auto 0 0; padding:16px 0 0; border-top:1px solid rgba(19,37,31,.16); list-style:none; font-size:13px; }
+    .mode li { margin:6px 0; } .mode li::before { content:"↳ "; color:var(--leaf); font-weight:800; }
+    .split { display:grid; grid-template-columns:1fr 1fr; gap:1px; background:var(--line); border:1px solid var(--line); }
+    .split > div { padding:36px; background:#fffdf7; } .split > div:last-child { background:#10251f; color:#e7f0e9; }
+    .split h3 { font:700 31px/1.2 var(--serif); } .split p { color:var(--muted); } .split > div:last-child p { color:#b7cbbd; }
+    .checklist { padding:0; margin:22px 0 0; list-style:none; } .checklist li { padding:10px 0; border-top:1px solid rgba(19,37,31,.14); font-size:14px; }
+    .checklist li::before { content:"✓"; display:inline-block; width:24px; color:var(--leaf); font-weight:800; } .split > div:last-child li { border-color:#315044; } .split > div:last-child li::before { color:var(--sun); }
+    .demo { display:grid; grid-template-columns:200px 1fr; gap:25px; padding:36px; color:#f6f2e9; background:var(--orange); }
+    .demo h2 { margin:0; font:700 39px/1.1 var(--serif); } .demo p { margin:6px 0 0; color:#fee5d3; }
+    .talk { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; } .talk div { padding:15px; background:rgba(255,255,255,.12); border:1px solid rgba(255,255,255,.25); font-size:13px; }
+    .talk b { display:block; margin-bottom:5px; color:#fff6ed; font-size:12px; letter-spacing:.08em; }
+    footer { padding:29px 0 45px; color:var(--muted); font-size:13px; display:flex; justify-content:space-between; gap:20px; }
+    @media (max-width:850px) { .hero,.workspaces,.split { grid-template-columns:1fr; } .principles { grid-template-columns:repeat(2,1fr); } .flow { grid-template-columns:repeat(3,1fr); } .step:nth-child(3) { border-right:0; } .step:nth-child(-n+3) { border-bottom:1px solid var(--line); } .section-head,.demo { grid-template-columns:1fr; gap:12px; } .modes,.talk { grid-template-columns:1fr; } }
+    @media (max-width:540px) { .shell { width:min(100% - 28px,1180px); } .hero { padding:48px 0; gap:26px; } .principles,.flow { grid-template-columns:1fr; } .step { border-right:0; border-bottom:1px solid var(--line); min-height:170px; } .step h3 { margin-top:24px; } .step:not(:last-child)::after { right:14px; top:auto; bottom:-12px; transform:rotate(90deg); } .fact-card div { grid-template-columns:1fr; gap:2px; } section { padding:52px 0; } }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar"><div class="brand"><span class="brand-mark">↗</span> INVESTMENT OS</div><a href="#demo">三分钟讲解 ↓</a></header>
+
+    <section class="hero">
+      <div><div class="eyebrow">LOCAL-FIRST · CODEX-POWERED · AUDITABLE</div><h1>不是一次聊天，<br>是一条可复核的<br>投资研究生产线。</h1><p class="lede">把真实持仓、观察池、行情、研究技能和每一次结论，组织为同一条本地优先、可回看、可迭代的工作流。</p><div class="pills"><span class="pill">A 股 &amp; 美股</span><span class="pill">本机 Codex</span><span class="pill">文件即事实来源</span><span class="pill">不执行交易</span></div></div>
+      <aside class="hero-note"><strong>核心问题</strong><p>研究结论从哪里来？用的是什么价格？当时持有什么？如果三个月后复看，是否还能回答这些问题？</p></aside>
+    </section>
+    <div class="rule"></div>
+
+    <section>
+      <div class="section-head"><div class="eyebrow">01 / DESIGN PRINCIPLES</div><div><h2>先保存事实，再让 AI 判断。</h2><p>这是一个“研究操作系统”，而不是把行情和提示词堆在一起的聊天界面。每个模块都围绕事实边界与可追溯性设计。</p></div></div>
+      <div class="principles">
+        <article class="principle"><div class="num">01 — FILES</div><h3>本地优先</h3><p>持仓、观察池、交易流水、市场快照和报告，都保存在自己的工作区。</p></article>
+        <article class="principle"><div class="num">02 — SNAPSHOT</div><h3>冻结输入</h3><p>每次运行前锁定组合与行情；报告永远有一个可以复算的当时版本。</p></article>
+        <article class="principle"><div class="num">03 — SKILLS</div><h3>路由专长</h3><p>晨报、复盘、买入前检查、行业、财报等任务，调用不同的 Codex Skills。</p></article>
+        <article class="principle"><div class="num">04 — AUDIT</div><h3>保留证据</h3><p>提示词、执行日志、外部来源和结果同步归档，方便解释与修正。</p></article>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><div class="eyebrow">02 / END-TO-END FLOW</div><div><h2>一条任务，从今天的事实走到明天的纪律。</h2><p>网页负责组织与冻结，Codex 负责调用已安装的研究 Skills，文件负责留存可复核证据。</p></div></div>
+      <div class="flow">
+        <article class="step"><div class="step-no">01 / MAINTAIN</div><h3>维护组合</h3><p>网页维护 A 股 / 美股真实持仓与观察池；日常买卖追加交易流水。</p><em>事实来源：portfolio YAML / journal</em></article>
+        <article class="step"><div class="step-no">02 / REFRESH</div><h3>更新行情</h3><p>按市场刷新指数、持仓和观察池报价。OpenBB 可作为本机能力扩展。</p><em>行情注明来源与抓取时间</em></article>
+        <article class="step"><div class="step-no">03 / CHOOSE</div><h3>选择任务</h3><p>晨报、收盘复盘、单股深度研究；研究可进一步选择具体的分析方式。</p><em>把“问什么”变成任务类型</em></article>
+        <article class="step"><div class="step-no">04 / FREEZE</div><h3>预检冻结</h3><p>运行前展示本次将使用的组合、观察池、行情与执行策略，再创建快照。</p><em>之后不被新报价悄悄改写</em></article>
+        <article class="step"><div class="step-no">05 / REASON</div><h3>Codex 执行</h3><p>本机已登录的 Codex CLI 调用对应 Skill；需要联网时，显式选择并保留来源。</p><em>不需要另配模型 API Key</em></article>
+        <article class="step"><div class="step-no">06 / ARCHIVE</div><h3>归档与复盘</h3><p>报告、输入、提示词、事件流、标准输出和错误都进入同一任务档案。</p><em>下次判断以证据为起点</em></article>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><div class="eyebrow">03 / SOURCE OF TRUTH</div><div><h2>“现在是什么”与“当时依据什么”，各有自己的位置。</h2><p>当前组合可以变化；已完成的报告不能被后续变更覆盖。这是把投资过程变成可学习资产的基础。</p></div></div>
+      <div class="workspaces"><div class="tree"><b>InvestmentOS/</b>
+├── <b>portfolios/</b>             <i># 当前 A 股 / 美股真实持仓</i>
+├── <b>portfolios/watchlists/</b> <i># 空仓但持续研究的标的</i>
+├── <b>journal/</b>                <i># 追加式买卖流水</i>
+├── <b>market-data/</b>            <i># 行情与公告原始快照</i>
+└── <b>analyses/YYYY-MM-DD/run-id/</b>
+    ├── context.json         <i># 冻结输入</i>
+    ├── result.md            <i># 完整研究报告</i>
+    ├── prompt.md            <i># 实际提示词</i>
+    ├── codex-events.jsonl   <i># 执行事件流</i>
+    └── research-sources.md  <i># 联网来源留痕</i></div>
+        <aside class="fact-card"><h3>事实边界</h3><dl><div><dt>当前持仓</dt><dd>组合文件是唯一事实来源；网页只是日常编辑入口。</dd></div><div><dt>收盘复盘</dt><dd>持仓、成本、价格、市值、指数都来自本次冻结快照。</dd></div><div><dt>联网补充</dt><dd>只补公告、新闻和行业背景，不能覆盖冻结事实。</dd></div><div><dt>历史报告</dt><dd>保留当时的输入；发现旧数据问题后，重新发起新任务，而非篡改历史。</dd></div></dl></aside>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><div class="eyebrow">04 / WHAT IT CAN DO</div><div><h2>同一个工作台，服务不同的研究节奏。</h2><p>先从手动生成建立可靠流程，再逐步发展到决策台账、规则回测和自动化提醒。</p></div></div>
+      <div class="modes">
+        <article class="mode"><div class="icon">☼</div><h3>每日晨报</h3><p>开盘前快速查看自己的组合、观察池和已保存的市场环境，明确今天要关注什么。</p><ul><li>双市场组合与观察池</li><li>市场快照与风险提示</li><li>归档为可回看日报</li></ul></article>
+        <article class="mode"><div class="icon">◐</div><h3>收盘复盘</h3><p>收盘后刷新并冻结真实数据，围绕持仓、观察池和下一交易日的条件化纪律做复核。</p><ul><li>A 股持仓专用复盘 Skill</li><li>成本为 0 的语义保护</li><li>可选联网补充层与来源留痕</li></ul></article>
+        <article class="mode"><div class="icon">↗</div><h3>单股深度研究</h3><p>按目的调用完整研究、买入前检查、行业、财报、新闻、管理层等多个研究模块。</p><ul><li>自动冻结目标行情</li><li>可受控联网补齐公开资料</li><li>报告、日志、来源完整归档</li></ul></article>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><div class="eyebrow">05 / GUARDRAILS</div><div><h2>AI 可以加速研究，但不能模糊责任边界。</h2><p>系统刻意把数据、判断和行动分开：它帮助形成条件化研究结论，不会替用户下单，也不会把未知包装成事实。</p></div></div>
+      <div class="split"><div><h3>系统保证什么</h3><ul class="checklist"><li>分析前明确展示和冻结输入</li><li>任务状态、日志与失败原因可追溯</li><li>Skill、提示词和外部来源能够核验</li><li>本机运行，不额外把个人组合发送给第三方模型 API</li></ul></div><div><h3>系统不替代什么</h3><ul class="checklist"><li>不执行交易，也不输出无条件交易指令</li><li>不把旧报告、新闻或猜测改写为真实成交</li><li>不把外部网络资料覆盖成本与市场快照</li><li>不以“数据不足”为由伪造完整结论</li></ul></div></div>
+    </section>
+
+    <section id="demo" class="demo"><div><div class="eyebrow" style="color:#fff6ed">FOR A TEAM WALKTHROUGH</div><h2>三分钟，<br>讲清楚它。</h2></div><div class="talk"><div><b>00:00 — 从真实组合开始</b>展示网页的持仓、观察池与交易流水。强调：文件是事实来源，网页是编辑器。</div><div><b>01:00 — 发起一次复盘</b>选择“收盘复盘”，看预检里刚刷新的行情与冻结边界，再让 Codex 执行 Skill。</div><div><b>02:00 — 打开分析档案</b>展示报告、实际提示词、来源、事件流和错误日志。强调：不是黑盒聊天，而是可复核过程。</div></div></section>
+    <footer><span>INVESTMENT OS · 本机优先的个人投资研究工作流</span><span>研究工具，不构成投资建议</span></footer>
+  </main>
+</body>
+</html>
