@@ -612,12 +612,16 @@ async function showAnalysis(id) {
     const errorSummary = resultMeta.error_summary || record.error_summary || {};
     const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
     const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 执行记录 <span>${escapeHtml(executionStatusLabel[execution.status] || "状态未知")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于执行记录功能启用之前，未保存 CLI 原始日志。</p>`;
-    const taskActions = record.status === "queued" ? `<div class="task-actions"><button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button></div>` : data.report_is_summary ? `<div class="task-error"><b>完整报告未归档</b><span>这条旧任务只保留了 CLI 最终摘要。可用同一份冻结输入重新生成完整报告，不会刷新或修改组合事实。</span></div><div class="task-actions"><button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button></div>` : ["failed", "blocked"].includes(record.status) ? `<div class="task-actions"><button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button></div>` : "";
+    const recoveryNotice = data.report_is_summary ? `<div class="task-error"><b>完整报告未归档</b><span>这条旧任务只保留了 CLI 最终摘要。可用同一份冻结输入重新生成完整报告，不会刷新或修改组合事实。</span></div>` : "";
+    const recoveryAction = record.status === "queued" ? `<button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button>` : data.report_is_summary ? `<button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button>` : ["failed", "blocked"].includes(record.status) ? `<button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button>` : "";
+    const deleteAction = ["completed", "failed", "blocked", "cancelled"].includes(record.status) ? `<button class="danger-button" data-delete-analysis="${escapeHtml(record.id)}">删除本条记录</button>` : "";
+    const taskActions = recoveryAction || deleteAction ? `<div class="task-actions">${recoveryAction}${deleteAction}</div>` : "";
     const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 已归档报告" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
-    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${taskActions}${executionPanel}${content}`;
+    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${recoveryNotice}${taskActions}${executionPanel}${content}`;
     $("[data-cancel-analysis]")?.addEventListener("click", () => cancelAnalysis(record.id));
     $("[data-retry-analysis]")?.addEventListener("click", () => retryAnalysis(record.id));
     $("[data-regenerate-analysis]")?.addEventListener("click", () => regenerateAnalysis(record.id));
+    $("[data-delete-analysis]")?.addEventListener("click", () => deleteAnalysis(record.id));
     renderHistory();
   } catch (error) { toast(error.message); }
 }
@@ -647,6 +651,24 @@ async function regenerateAnalysis(id) {
     await loadAll();
     await showAnalysis(result.record.id);
   } catch (error) { toast(error.message); }
+}
+
+async function deleteAnalysis(id) {
+  const record = state.analyses.find((item) => item.id === id);
+  const title = record ? analysisTitle(record) : id;
+  const confirmed = window.confirm(`确定删除“${title}”这条分析记录吗？\n\n将永久删除其冻结输入、报告、执行日志和外部来源留痕；不会影响当前持仓、观察池、交易流水或行情数据。`);
+  if (!confirmed) return;
+  const button = $("[data-delete-analysis]");
+  if (button) { button.disabled = true; button.textContent = "正在删除…"; }
+  try {
+    await api(`/api/analyses/${encodeURIComponent(id)}`, { method: "DELETE" });
+    state.selectedAnalysis = null;
+    await loadAll();
+    toast("分析记录及其归档文件已删除");
+  } catch (error) {
+    if (button) { button.disabled = false; button.textContent = "删除本条记录"; }
+    toast(error.message);
+  }
 }
 
 async function loadAll() {

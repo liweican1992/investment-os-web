@@ -1841,6 +1841,36 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         except FileExistsError:
             self.send_json({"error": "任务标识冲突，请重试"}, HTTPStatus.CONFLICT)
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        prefix = "/api/analyses/"
+        if not parsed.path.startswith(prefix) or parsed.path.count("/") != 3:
+            self.send_json({"error": "未知接口"}, HTTPStatus.NOT_FOUND)
+            return
+        analysis_id = parsed.path[len(prefix):]
+        run_dir = analysis_path(self.paths, analysis_id)
+        if not run_dir:
+            self.send_json({"error": "未找到分析记录"}, HTTPStatus.NOT_FOUND)
+            return
+        analyses_root = self.paths["analyses"].resolve()
+        resolved_run_dir = run_dir.resolve()
+        if resolved_run_dir.parent.parent != analyses_root:
+            self.send_json({"error": "分析归档路径不合法，拒绝删除"}, HTTPStatus.BAD_REQUEST)
+            return
+        removable_statuses = {"completed", "failed", "blocked", "cancelled"}
+        with WRITE_LOCK:
+            record = read_json(resolved_run_dir / "record.json", {})
+            if record.get("status") not in removable_statuses:
+                self.send_json({"error": "只能删除已归档、失败、待处理或已取消的记录；排队或运行中的任务不能删除。"}, HTTPStatus.CONFLICT)
+                return
+            archive_day = resolved_run_dir.parent
+            shutil.rmtree(resolved_run_dir)
+            try:
+                archive_day.rmdir()
+            except OSError:
+                pass
+        self.send_json({"ok": True, "deleted_id": analysis_id})
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Start the local Investment OS web workspace")
