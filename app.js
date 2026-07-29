@@ -443,9 +443,14 @@ async function showAnalysis(id) {
     const data = await api(`/api/analyses/${encodeURIComponent(id)}`);
     const record = data.record;
     const openFile = data.has_result ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">${record.status === "completed" ? "打开归档报告" : "预览已生成报告"} ↗</a>` : "";
+    const execution = data.execution || {};
+    const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : "运行中或旧记录";
+    const logLabels = { "prompt.md": "实际提示词", "execution.json": "执行摘要", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
+    const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
+    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 调用历史 <span>${escapeHtml(execution.status || "已归档")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于调用历史功能之前，未保存 CLI 原始日志。</p>`;
     const liveNote = record.status === "running" ? "分析仍在进行中；以下为当前可用内容。" : "";
     const content = data.has_result ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告预览" src="/reports/${encodeURIComponent(record.id)}"></iframe>` : `<p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
-    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${content}`;
+    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${executionPanel}${content}`;
     renderHistory();
   } catch (error) { toast(error.message); }
 }

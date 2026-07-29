@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from datetime import datetime
 from http import HTTPStatus
@@ -779,6 +780,11 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     record_path = run_dir / "record.json"
     result_path = run_dir / "result.md"
     context_path = run_dir / "context.json"
+    prompt_path = run_dir / "prompt.md"
+    execution_path = run_dir / "execution.json"
+    events_path = run_dir / "codex-events.jsonl"
+    stdout_path = run_dir / "stdout.log"
+    stderr_path = run_dir / "stderr.log"
     record["status"] = "running"
     record["started_at"] = now()
     record["status_detail"] = "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
@@ -796,6 +802,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     command = [
         executable,
         "exec",
+        "--json",
         "--skip-git-repo-check",
         "--cd",
         str(paths["root"]),
@@ -803,20 +810,50 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         str(result_path),
         prompt,
     ]
+    execution = {
+        "schema": "investment-os/codex-execution-v1",
+        "started_at": record["started_at"],
+        "status": "running",
+        "command": [str(part) for part in command[:-1]],
+        "prompt_file": prompt_path.name,
+        "event_file": events_path.name,
+        "stdout_file": stdout_path.name,
+        "stderr_file": stderr_path.name,
+    }
+    started = time.monotonic()
+    with WRITE_LOCK:
+        prompt_path.write_text(prompt + "\n", encoding="utf-8")
+        write_json(execution_path, execution)
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
+        events_path.write_text(completed.stdout or "", encoding="utf-8")
+        stdout_path.write_text(completed.stdout or "", encoding="utf-8")
+        stderr_path.write_text(completed.stderr or "", encoding="utf-8")
+        execution.update({"exit_code": completed.returncode, "status": "completed" if completed.returncode == 0 else "failed"})
         if completed.returncode != 0:
             raise RuntimeError((completed.stderr or completed.stdout or "Codex 未返回错误详情").strip()[-1600:])
         if not result_path.exists():
             result_path.write_text(completed.stdout or "Codex 未返回可保存的分析内容。", encoding="utf-8")
         completed_detail = "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         record.update({"status": "completed", "completed_at": now(), "status_detail": completed_detail, "result_file": str(result_path.relative_to(paths["root"]))})
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        timeout_stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
+        timeout_stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
+        events_path.write_text(timeout_stdout, encoding="utf-8")
+        stdout_path.write_text(timeout_stdout, encoding="utf-8")
+        stderr_path.write_text(timeout_stderr, encoding="utf-8")
+        execution.update({"status": "timed_out", "exit_code": None})
         record.update({"status": "failed", "completed_at": now(), "status_detail": "Codex 分析在 15 分钟内未完成，可从记录详情重试。"})
     except Exception as exc:  # noqa: BLE001
+        if not stderr_path.exists():
+            stderr_path.write_text(str(exc), encoding="utf-8")
+        execution.update({"status": "failed", "error": str(exc)})
         record.update({"status": "failed", "completed_at": now(), "status_detail": str(exc)})
-    with WRITE_LOCK:
-        write_json(record_path, record)
+    finally:
+        execution.update({"completed_at": now(), "duration_seconds": round(time.monotonic() - started, 2)})
+        with WRITE_LOCK:
+            write_json(execution_path, execution)
+            write_json(record_path, record)
 
 
 class InvestmentHandler(SimpleHTTPRequestHandler):
@@ -848,6 +885,15 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         # keeps the archived Markdown readable in a tab without downloading it.
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def send_text_file(self, path: Path) -> None:
+        encoded = path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Disposition", f'inline; filename="{path.name}"')
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -929,6 +975,19 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/analyses":
                 self.send_json({"items": list_analyses(self.paths)})
                 return
+            if parsed.path.startswith("/api/analyses/") and "/logs/" in parsed.path:
+                parts = parsed.path.split("/")
+                if len(parts) != 6 or parts[4] != "logs":
+                    self.send_json({"error": "日志路径不正确"}, HTTPStatus.NOT_FOUND)
+                    return
+                run_dir = analysis_path(self.paths, parts[3])
+                allowed = {"prompt.md", "execution.json", "codex-events.jsonl", "stdout.log", "stderr.log"}
+                filename = parts[5]
+                if not run_dir or filename not in allowed or not (run_dir / filename).is_file():
+                    self.send_json({"error": "该运行暂无此日志"}, HTTPStatus.NOT_FOUND)
+                    return
+                self.send_text_file(run_dir / filename)
+                return
             if parsed.path.startswith("/reports/"):
                 analysis_id = parsed.path.rsplit("/", 1)[-1]
                 run_dir = analysis_path(self.paths, analysis_id)
@@ -955,7 +1014,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 result_path = resolve_report_file(run_dir)
                 is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
                 result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else "HTML 报告已生成，可点击“预览报告”查看当前内容。"
-                self.send_json({"record": read_json(run_dir / "record.json", {}), "result": result, "has_result": bool(result_path), "report_format": "html" if is_html else "markdown" if result_path else None})
+                log_names = [name for name in ("prompt.md", "execution.json", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
+                self.send_json({"record": read_json(run_dir / "record.json", {}), "result": result, "has_result": bool(result_path), "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "logs": log_names})
                 return
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
