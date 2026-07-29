@@ -638,6 +638,11 @@ def resolve_report_file(run_dir: Path | None) -> Path | None:
     return None
 
 
+def has_archived_report(record: dict[str, Any], result_path: Path | None) -> bool:
+    """A result file is user-visible only after the task has completed and been archived."""
+    return bool(result_path and record.get("status") == "completed")
+
+
 def inline_markdown(text: str) -> str:
     """Render the small, safe Markdown subset commonly produced by reports."""
     rendered = escape(text)
@@ -1471,18 +1476,20 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
             if parsed.path.startswith("/reports/"):
                 analysis_id = parsed.path.rsplit("/", 1)[-1]
                 run_dir = analysis_path(self.paths, analysis_id)
+                record = read_json(run_dir / "record.json", {}) if run_dir else {}
                 result_path = resolve_report_file(run_dir)
-                if not result_path:
-                    self.send_json({"error": "该任务尚无可打开的分析文件"}, HTTPStatus.NOT_FOUND)
+                if not has_archived_report(record, result_path):
+                    self.send_json({"error": "任务尚未完成并归档，暂不能打开报告。"}, HTTPStatus.CONFLICT)
                     return
-                self.send_rendered_report(result_path, read_json(run_dir / "record.json", {}), embedded=query.get("embed", [""])[0] == "1")
+                self.send_rendered_report(result_path, record, embedded=query.get("embed", [""])[0] == "1")
                 return
             if parsed.path.startswith("/api/analyses/") and parsed.path.endswith("/file"):
                 analysis_id = parsed.path.rsplit("/", 2)[-2]
                 run_dir = analysis_path(self.paths, analysis_id)
+                record = read_json(run_dir / "record.json", {}) if run_dir else {}
                 result_path = resolve_report_file(run_dir)
-                if not result_path:
-                    self.send_json({"error": "该任务尚无可打开的分析文件"}, HTTPStatus.NOT_FOUND)
+                if not has_archived_report(record, result_path):
+                    self.send_json({"error": "任务尚未完成并归档，暂不能打开报告。"}, HTTPStatus.CONFLICT)
                     return
                 self.send_markdown(result_path.read_text(encoding="utf-8", errors="replace"), result_path.name)
                 return
@@ -1491,12 +1498,14 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 if not run_dir:
                     self.send_json({"error": "未找到分析记录"}, HTTPStatus.NOT_FOUND)
                     return
-                result_path = resolve_report_file(run_dir)
+                record = read_json(run_dir / "record.json", {})
+                candidate_result = resolve_report_file(run_dir)
+                archived_report = has_archived_report(record, candidate_result)
+                result_path = candidate_result if archived_report else None
                 is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
-                result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else "HTML 报告已生成，可点击“预览报告”查看当前内容。"
+                result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else ""
                 log_names = [name for name in ("context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
                 context = read_json(run_dir / "context.json", {})
-                record = read_json(run_dir / "record.json", {})
                 report_is_summary = bool(
                     result_path
                     and record.get("analysis_type") == "research"
@@ -1504,7 +1513,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     and not (run_dir / "summary.md").is_file()
                     and "已完成并准出" in result
                 )
-                self.send_json({"record": record, "result": result, "has_result": bool(result_path), "report_is_summary": report_is_summary, "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
+                self.send_json({"record": record, "result": result, "has_archived_report": archived_report, "report_is_summary": report_is_summary, "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
                 return
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)

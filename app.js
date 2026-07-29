@@ -7,7 +7,8 @@ if (window.location.protocol === "file:") {
 const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1 };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
-const statusLabel = { queued: "排队中", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理", cancelled: "已取消" };
+const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
+const executionStatusLabel = { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", timed_out: "已超时", blocked: "待处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
 const researchModes = {
   deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: { "a-share": "例如：600350 / 山东高速", us: "例如：NVDA / 英伟达" }, searchable: true },
@@ -30,6 +31,12 @@ const signedPercent = (value) => {
   return `${numeric > 0 ? "+" : ""}${numeric.toFixed(2)}%`;
 };
 const analysisTitle = (record) => record.target || `${marketLabel[record.market] || ""}${analysisLabel[record.analysis_type] || "分析"}`;
+const analysisOutputMessage = (record, result) => {
+  if (record.status === "queued") return "任务正在队列中等待，尚未开始执行。";
+  if (record.status === "running") return "任务正在由 Codex 执行。完整报告会在执行成功并归档后显示在这里。";
+  if (record.status === "completed") return result || "任务已完成，但未找到已归档报告；请查看执行记录。";
+  return result || record.status_detail || "当前没有可展示的任务输出。";
+};
 const localDateTime = () => {
   const date = new Date();
   date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
@@ -589,22 +596,21 @@ async function showAnalysis(id) {
     state.selectedAnalysis = id;
     const data = await api(`/api/analyses/${encodeURIComponent(id)}`);
     const record = data.record;
-    const openFile = data.has_result ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">${record.status === "completed" ? "打开归档报告" : "预览已生成报告"} ↗</a>` : "";
+    const openFile = data.has_archived_report ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">打开已归档报告 ↗</a>` : "";
     const execution = data.execution || {};
     const resultMeta = data.result_meta || {};
     const researchData = data.research_data || {};
-    const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : "运行中或旧记录";
-    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "结果元数据", "research-sources.md": "外部来源核验", "summary.md": "CLI 交付摘要", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
+    const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : record.status === "running" ? "尚未完成" : "未记录（旧任务）";
+    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "归档结果元数据", "research-sources.md": "外部来源核验", "summary.md": "CLI 最后回复（非完整报告）", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
     const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
     const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
     const sources = resultMeta.research_sources || researchData.sources || {};
     const sourceSummary = Object.entries(sources).map(([key, item]) => `<span>${escapeHtml(key)}：${escapeHtml(item.status || "missing")}${item.provider ? ` · ${escapeHtml(item.provider)}` : ""}</span>`).join("");
     const errorSummary = resultMeta.error_summary || record.error_summary || {};
     const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
-    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 调用历史 <span>${escapeHtml(execution.status || "已归档")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于调用历史功能之前，未保存 CLI 原始日志。</p>`;
+    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 执行记录 <span>${escapeHtml(executionStatusLabel[execution.status] || "状态未知")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于执行记录功能启用之前，未保存 CLI 原始日志。</p>`;
     const taskActions = record.status === "queued" ? `<div class="task-actions"><button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button></div>` : data.report_is_summary ? `<div class="task-error"><b>完整报告未归档</b><span>这条旧任务只保留了 CLI 最终摘要。可用同一份冻结输入重新生成完整报告，不会刷新或修改组合事实。</span></div><div class="task-actions"><button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button></div>` : ["failed", "blocked"].includes(record.status) ? `<div class="task-actions"><button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button></div>` : "";
-    const liveNote = record.status === "running" ? "分析仍在进行中；以下为当前可用内容。" : "";
-    const content = data.has_result && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告预览" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
+    const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 已归档报告" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
     $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${taskActions}${executionPanel}${content}`;
     $("[data-cancel-analysis]")?.addEventListener("click", () => cancelAnalysis(record.id));
     $("[data-retry-analysis]")?.addEventListener("click", () => retryAnalysis(record.id));
