@@ -191,6 +191,77 @@ function openModal(content) {
   $("[data-modal-cancel]")?.addEventListener("click", closeModal);
 }
 
+function instrumentSearchCopy(market) {
+  return market === "a-share"
+    ? "按股票名称、拼音或六码代码搜索。结果来自东方财富公开证券目录；选中后仅加入当前编辑区。"
+    : "按公司名称或代码搜索。结果来自 Yahoo Finance；选中后仅加入当前编辑区。";
+}
+
+function isExistingInstrument(symbol) {
+  const normalized = String(symbol || "").trim().toUpperCase();
+  const inWatchlist = (state.marketData?.watchlist || []).some((item) => String(item.symbol || "").trim().toUpperCase() === normalized);
+  const inPositions = (state.marketData?.positions || []).some((item) => String(item.symbol || "").trim().toUpperCase() === normalized);
+  return { inWatchlist, inPositions };
+}
+
+function addWatchInstrument(item) {
+  const existing = isExistingInstrument(item.symbol);
+  if (existing.inPositions) { toast(`${item.symbol} 已在真实持仓中，不能重复加入观察池`); return; }
+  if (existing.inWatchlist) { toast(`${item.symbol} 已在当前观察池中`); return; }
+  state.marketData.watchlist.push({ symbol: item.symbol, name: item.name, thesis: "", entry_condition: "", pause_condition: "", status: "watch" });
+  closeModal();
+  renderMarketEditor();
+  toast(`${item.name} 已加入编辑区，点击“保存变更”后写入本机工作区`);
+}
+
+function renderInstrumentResults(results, provider) {
+  const target = $("#instrument-search-results");
+  if (!results.length) {
+    target.innerHTML = `<div class="instrument-search-empty">没有找到匹配标的。可尝试完整名称、代码，或改为手动填写。</div>`;
+    return;
+  }
+  target.innerHTML = `<p class="instrument-search-source">${escapeHtml(provider)} · 选择一个标的加入观察池</p>${results.map((item) => `<button type="button" class="instrument-result" data-instrument-symbol="${escapeHtml(item.symbol)}" data-instrument-name="${escapeHtml(item.name)}"><span><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.exchange || "—")}</small></span><code>${escapeHtml(item.symbol)}</code><i>+</i></button>`).join("")}`;
+  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => addWatchInstrument({ symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName })));
+}
+
+async function submitInstrumentSearch(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const term = form.elements.query.value.trim();
+  if (!term) { toast("请输入股票名称或代码"); return; }
+  const submit = form.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  submit.textContent = "搜索中…";
+  $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty">正在查询本地配置的数据源…</div>`;
+  try {
+    const result = await api(`/api/instruments/search?market=${encodeURIComponent(state.market)}&q=${encodeURIComponent(term)}`);
+    renderInstrumentResults(result.results || [], result.provider || "公开证券目录");
+  } catch (error) {
+    $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty error">${escapeHtml(error.message)}。你仍可手动填写。</div>`;
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "搜索";
+  }
+}
+
+function showManualWatchForm() {
+  $("#instrument-search-body").innerHTML = `<form id="manual-watch-form" class="modal-form"><label>代码<input name="symbol" required placeholder="${state.market === "a-share" ? "例如：601398" : "例如：AAPL"}" /></label><label>名称<input name="name" required placeholder="例如：工商银行 / Apple Inc." /></label><p class="modal-footnote full">手动录入不会校验证券代码；保存前请确认市场和代码正确。</p><div class="modal-actions"><button type="button" class="outline-button" id="back-to-search">返回搜索</button><button class="primary-button" type="submit">加入编辑区</button></div></form>`;
+  $("#back-to-search").addEventListener("click", showInstrumentSearchModal);
+  $("#manual-watch-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    addWatchInstrument({ symbol: String(data.symbol).trim().toUpperCase(), name: String(data.name).trim() });
+  });
+}
+
+function showInstrumentSearchModal() {
+  const marketName = marketLabel[state.market];
+  openModal(`<div class="modal-head"><p class="kicker">INSTRUMENT LOOKUP</p><h2>添加${marketName}观察标的</h2><p>${instrumentSearchCopy(state.market)}</p></div><div id="instrument-search-body"><form id="instrument-search-form" class="instrument-search-form"><input name="query" autocomplete="off" autofocus placeholder="${state.market === "a-share" ? "例如：工商银行、GSYH、601398" : "例如：Apple、AAPL"}" /><button class="primary-button" type="submit">搜索</button></form><div id="instrument-search-results" class="instrument-search-results"><div class="instrument-search-empty">输入名称或代码开始搜索。</div></div><div class="modal-actions"><button type="button" class="outline-button" id="manual-watch">手动填写</button><button type="button" class="outline-button" data-modal-cancel>取消</button></div></div>`);
+  $("#instrument-search-form").addEventListener("submit", submitInstrumentSearch);
+  $("#manual-watch").addEventListener("click", showManualWatchForm);
+  $("#instrument-search-form").elements.query.focus();
+}
+
 function showTransactionModal() {
   const existing = state.marketData?.positions || [];
   const options = existing.map((position) => `<option value="${escapeHtml(position.symbol || "")}" data-name="${escapeHtml(position.name || "")}">${escapeHtml(position.symbol || "")} · ${escapeHtml(position.name || "")}</option>`).join("");
@@ -319,7 +390,7 @@ async function loadAll() {
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
 document.querySelectorAll(".market-tab").forEach((button) => button.addEventListener("click", () => { state.market = button.dataset.market; document.querySelectorAll(".market-tab").forEach((node) => node.classList.toggle("active", node === button)); loadMarket(); }));
 $("#add-position").addEventListener("click", () => { state.marketData.positions.push({ symbol: "", name: "", quantity: "", cost: "", close: "", market_value: "" }); renderMarketEditor(); });
-$("#add-watch").addEventListener("click", () => { state.marketData.watchlist.push({ symbol: "", name: "未命名标的", thesis: "", entry_condition: "", pause_condition: "", status: "watch" }); renderMarketEditor(); });
+$("#add-watch").addEventListener("click", showInstrumentSearchModal);
 $("#record-transaction").addEventListener("click", showTransactionModal);
 $("#save-market").addEventListener("click", saveMarket);
 $("#analysis-form").addEventListener("submit", startAnalysis);

@@ -21,7 +21,7 @@ from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -417,6 +417,91 @@ def sina_request(symbols: list[str]) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
+def search_a_share_instruments(query: str) -> list[dict[str, str]]:
+    """Search A-share codes and names through Eastmoney's public suggestion API.
+
+    OpenBB's equity-search endpoint currently targets SEC/Intrinio instruments,
+    so it is not a reliable A-share name directory.  This lookup is deliberately
+    read-only and returns only a small, selectable instrument identity.
+    """
+    request = Request(
+        "https://searchapi.eastmoney.com/api/suggest/get?"
+        + urlencode({"input": query, "type": "14", "count": "10", "market": "1"}),
+        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    try:
+        payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"A 股证券搜索暂时不可用：{exc}") from exc
+    rows = payload.get("QuotationCodeTable", {}).get("Data", [])
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        symbol = str(row.get("Code", "")).strip()
+        name = str(row.get("Name", "")).strip()
+        if (
+            row.get("Classify") != "AStock"
+            or not re.fullmatch(r"\d{6}", symbol)
+            or not name
+            or symbol in seen
+        ):
+            continue
+        seen.add(symbol)
+        results.append(
+            {
+                "symbol": symbol,
+                "name": name,
+                "exchange": str(row.get("SecurityTypeName") or "A 股"),
+                "provider": "eastmoney",
+            }
+        )
+    return results
+
+
+def search_us_instruments(query: str) -> list[dict[str, str]]:
+    """Search US instruments without requiring an OpenBB REST service or key."""
+    request = Request(
+        "https://query2.finance.yahoo.com/v1/finance/search?"
+        + urlencode({"q": query, "quotesCount": "10", "newsCount": "0"}),
+        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    try:
+        payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"美股证券搜索暂时不可用：{exc}") from exc
+    accepted_types = {"EQUITY", "ETF", "MUTUALFUND"}
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in payload.get("quotes", []):
+        symbol = str(row.get("symbol", "")).strip().upper()
+        name = str(row.get("longname") or row.get("shortname") or "").strip()
+        if not symbol or not name or str(row.get("quoteType", "")).upper() not in accepted_types or symbol in seen:
+            continue
+        seen.add(symbol)
+        results.append(
+            {
+                "symbol": symbol,
+                "name": name,
+                "exchange": str(row.get("exchDisp") or row.get("exchange") or "US"),
+                "provider": "yahoo-finance",
+            }
+        )
+    return results
+
+
+def search_instruments(market: str, query: str) -> dict[str, Any]:
+    query = query.strip()
+    if market not in {"a-share", "us"}:
+        raise ValueError("不支持的市场")
+    if not query:
+        raise ValueError("请输入股票名称或代码")
+    if len(query) > 64:
+        raise ValueError("搜索内容不能超过 64 个字符")
+    if market == "a-share":
+        return {"market": market, "provider": "eastmoney", "results": search_a_share_instruments(query)}
+    return {"market": market, "provider": "yahoo-finance", "results": search_us_instruments(query)}
+
+
 def fetch_a_share_market(symbols: list[str]) -> dict[str, Any]:
     stock_symbols = [(symbol, sina_stock_symbol(symbol)) for symbol in symbols]
     stock_symbols = [(symbol, sina) for symbol, sina in stock_symbols if sina]
@@ -727,6 +812,11 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/market":
                 market = query.get("market", ["a-share"])[0]
                 self.send_json(get_market_data(self.paths, market))
+                return
+            if parsed.path == "/api/instruments/search":
+                market = query.get("market", ["a-share"])[0]
+                term = query.get("q", [""])[0]
+                self.send_json(search_instruments(market, term))
                 return
             if parsed.path == "/api/analyses":
                 self.send_json({"items": list_analyses(self.paths)})
