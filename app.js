@@ -95,12 +95,21 @@ function renderAnalysisRows(root, records, selectable) {
 
 function positionRow(item, index) {
   const columns = [["symbol", "代码"], ["name", "名称"], ["quantity", "数量"], ["cost", "成本"], ["close", "最新价"], ["market_value", "市值"]];
-  return `<tr data-index="${index}">${columns.map(([key, label]) => `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr>`;
+  const moneyFields = new Set(["cost", "close", "market_value"]);
+  const currency = state.market === "us" ? "$" : "¥";
+  return `<tr data-index="${index}">${columns.map(([key, label]) => moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>` : `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr>`;
 }
 
 function watchCard(item, index) {
   const marketTag = state.market === "a-share" ? "A 股" : "US";
-  return `<article class="watch-card" data-watch-index="${index}"><header class="watch-card-header"><input class="watch-name-input" aria-label="股票名称" data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><label class="watch-symbol-chip"><span>${marketTag}</span><input aria-label="证券代码" data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></label><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button></header><label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
+  const quote = Number(item.close);
+  const hasQuote = item.close !== "" && item.close !== null && item.close !== undefined && Number.isFinite(quote);
+  const change = Number(item.change_pct);
+  const currency = state.market === "us" ? "$" : "¥";
+  const quoteSummary = hasQuote
+    ? `<div class="watch-quote"><span>最新价</span><b>${currency}${number(quote)}</b>${Number.isFinite(change) ? `<em class="${change >= 0 ? "up" : "down"}">${signedPercent(change)}</em>` : ""}<small>${escapeHtml(item.quote_provider || "—")} · ${escapeHtml(item.quote_asof || "时间未记录")}</small></div>`
+    : `<div class="watch-quote missing"><span>尚未获取报价</span><small>点击“刷新${marketLabel[state.market]}盘面”后同步观察池</small></div>`;
+  return `<article class="watch-card" data-watch-index="${index}"><header class="watch-card-header"><input class="watch-name-input" aria-label="股票名称" data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><label class="watch-symbol-chip"><span>${marketTag}</span><input aria-label="证券代码" data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></label><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button></header>${quoteSummary}<label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
 }
 
 function transactionRow(item) {
@@ -123,6 +132,8 @@ function renderMarketEditor() {
   const watchlist = state.marketData?.watchlist || [];
   const refresh = state.marketData?.last_quote_refresh;
   $("#position-count").textContent = `${positions.length} 项`;
+  const currencyLabel = state.market === "us" ? "美元" : "元";
+  document.querySelectorAll("[data-money-heading]").forEach((heading) => { heading.textContent = `${heading.dataset.moneyHeading === "market_value" ? "市值" : heading.dataset.moneyHeading === "close" ? "最新价" : "成本"}（${currencyLabel}）`; });
   $("#market-updated").textContent = refresh ? `${marketLabel[state.market]} · 行情：${refresh.provider} · ${refresh.fetched_at} · ${Object.keys(refresh.indexes || {}).length} 个指数` : `${marketLabel[state.market]} · 仅保存到本机文件工作区`;
   $("#watch-heading").textContent = `${marketLabel[state.market]}观察池与条件`;
   $("#watch-help").textContent = `${marketLabel[state.market]}观察池只记录未持有但持续研究的标的；保存后会进入该市场的晨报和复盘。`;
@@ -136,7 +147,7 @@ function renderMarketEditor() {
 
 function collectMarketEditor() {
   const positions = [...document.querySelectorAll("#position-editor tr[data-index]")].map((row) => Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, input.value.trim()]))).filter((item) => item.symbol || item.name);
-  const watchlist = [...document.querySelectorAll(".watch-card[data-watch-index]")].map((card) => Object.fromEntries([...card.querySelectorAll("[data-watch-field]")].map((input) => [input.dataset.watchField, input.value.trim()]))).filter((item) => item.symbol || item.name);
+  const watchlist = [...document.querySelectorAll(".watch-card[data-watch-index]")].map((card, index) => ({ ...(state.marketData?.watchlist?.[index] || {}), ...Object.fromEntries([...card.querySelectorAll("[data-watch-field]")].map((input) => [input.dataset.watchField, input.value.trim()]) ) })).filter((item) => item.symbol || item.name);
   return { positions, watchlist };
 }
 
@@ -158,7 +169,8 @@ async function refreshMarketQuotes(market) {
     const result = await api("/api/market/refresh-quotes", { method: "POST", body: JSON.stringify({ market }) });
     const indexCount = Object.keys(result.snapshot?.indexes || {}).length;
     const failures = result.snapshot?.errors?.length || 0;
-    toast(`${marketLabel[market]}行情已刷新：${indexCount} 个指数${failures ? `，${failures} 项待复核` : ""}`);
+    const instruments = Number(result.quoted_instruments || 0);
+    toast(`${marketLabel[market]}行情已刷新：${indexCount} 个指数，${instruments} 个持仓/观察标的${failures ? `，${failures} 项待复核` : ""}`);
     await loadAll();
     if (state.market === market) await loadMarket();
   } catch (error) { toast(`行情刷新失败：${error.message}`); }

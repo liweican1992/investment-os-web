@@ -566,6 +566,16 @@ def refresh_a_share_quotes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict
         position["market_value"] = round(value_number(position.get("quantity")) * quote["close"], 2)
         position["quote_asof"] = f"{quote['date']} {quote['time']}".strip()
         position["quote_provider"] = quote["provider"]
+    for item in watchlist.get("items", []):
+        quote = snapshot["quotes"].get(item.get("symbol"))
+        if not quote:
+            continue
+        item["name"] = item.get("name") or quote["name"]
+        item["close"] = quote["close"]
+        item["previous_close"] = quote["previous_close"]
+        item["change_pct"] = quote["change_pct"]
+        item["quote_asof"] = f"{quote['date']} {quote['time']}".strip()
+        item["quote_provider"] = quote["provider"]
     portfolio["updated_at"] = now()
     portfolio["last_quote_refresh"] = {
         "fetched_at": snapshot["fetched_at"],
@@ -577,6 +587,8 @@ def refresh_a_share_quotes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict
     safe_time = datetime.now().astimezone().strftime("%H%M%S")
     with WRITE_LOCK:
         write_json(portfolio_path, portfolio)
+        watchlist["updated_at"] = now()
+        write_json(market_document(paths, "a-share", "watchlist"), watchlist)
         write_json(paths["market_data"] / "a-share" / today() / f"quotes-{safe_time}.json", snapshot)
     return snapshot, portfolio
 
@@ -612,21 +624,87 @@ def fetch_us_market_indexes() -> dict[str, Any]:
     return {"fetched_at": now(), "provider": "yahoo-finance", "quotes": {}, "indexes": indexes, "errors": errors}
 
 
+def fetch_us_market(symbols: list[str]) -> dict[str, Any]:
+    """Fetch US index context plus individual holding/watchlist quotes."""
+    snapshot = fetch_us_market_indexes()
+    quotes: dict[str, dict[str, Any]] = {}
+    errors: list[str] = snapshot["errors"]
+    seen: set[str] = set()
+    for raw_symbol in symbols:
+        symbol = str(raw_symbol).strip().upper()
+        if not symbol or symbol in seen:
+            continue
+        seen.add(symbol)
+        if not re.fullmatch(r"[A-Z0-9.^-]{1,20}", symbol):
+            errors.append(f"{symbol}: 代码格式不支持")
+            continue
+        try:
+            request = Request(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d",
+                headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+            )
+            payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
+            result = payload.get("chart", {}).get("result", [])[0] or {}
+            meta = result.get("meta", {})
+            close = meta.get("regularMarketPrice") or meta.get("previousClose")
+            previous_close = meta.get("regularMarketPreviousClose") or meta.get("chartPreviousClose") or meta.get("previousClose")
+            if close is None or previous_close in (None, 0):
+                raise ValueError("价格字段不完整")
+            close_value = float(close)
+            previous_value = float(previous_close)
+            quotes[symbol] = {
+                "name": meta.get("longName") or meta.get("shortName") or symbol,
+                "close": close_value,
+                "previous_close": previous_value,
+                "change_pct": round((close_value / previous_value - 1) * 100, 2),
+                "provider": "yahoo-finance",
+            }
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{symbol}: 个股行情请求失败：{exc}")
+    snapshot["quotes"] = quotes
+    return snapshot
+
+
 def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Persist the broad-market context used by the US morning report."""
+    """Persist US index, holding, and watchlist quotes in one snapshot."""
     portfolio_path = market_document(paths, "us", "portfolio")
     portfolio = read_json(portfolio_path, {"market": "us", "positions": []})
-    snapshot = fetch_us_market_indexes()
+    watchlist_path = market_document(paths, "us", "watchlist")
+    watchlist = read_json(watchlist_path, {"market": "us", "items": []})
+    symbols = [item.get("symbol", "") for item in portfolio.get("positions", []) + watchlist.get("items", [])]
+    snapshot = fetch_us_market(symbols)
+    for position in portfolio.get("positions", []):
+        quote = snapshot["quotes"].get(str(position.get("symbol", "")).upper())
+        if not quote:
+            continue
+        position["name"] = position.get("name") or quote["name"]
+        position["close"] = quote["close"]
+        position["market_value"] = round(value_number(position.get("quantity")) * quote["close"], 2)
+        position["quote_asof"] = snapshot["fetched_at"]
+        position["quote_provider"] = quote["provider"]
+    for item in watchlist.get("items", []):
+        quote = snapshot["quotes"].get(str(item.get("symbol", "")).upper())
+        if not quote:
+            continue
+        item["name"] = item.get("name") or quote["name"]
+        item["close"] = quote["close"]
+        item["previous_close"] = quote["previous_close"]
+        item["change_pct"] = quote["change_pct"]
+        item["quote_asof"] = snapshot["fetched_at"]
+        item["quote_provider"] = quote["provider"]
     portfolio["updated_at"] = now()
     portfolio["last_quote_refresh"] = {
         "fetched_at": snapshot["fetched_at"],
         "provider": snapshot["provider"],
         "indexes": snapshot["indexes"],
+        "quotes": snapshot["quotes"],
         "errors": snapshot["errors"],
     }
     safe_time = datetime.now().astimezone().strftime("%H%M%S")
     with WRITE_LOCK:
         write_json(portfolio_path, portfolio)
+        watchlist["updated_at"] = now()
+        write_json(watchlist_path, watchlist)
         write_json(paths["market_data"] / "us" / today() / f"indexes-{safe_time}.json", snapshot)
     return snapshot, portfolio
 
@@ -894,7 +972,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     snapshot, portfolio = refresh_us_market_indexes(self.paths)
                 else:
                     raise ValueError("不支持的市场")
-                self.send_json({"ok": True, "snapshot": snapshot, "updated_positions": len(portfolio.get("positions", []))})
+                self.send_json({"ok": True, "snapshot": snapshot, "updated_positions": len(portfolio.get("positions", [])), "quoted_instruments": len(snapshot.get("quotes", {}))})
                 return
             if self.path == "/api/transactions":
                 market = str(body.get("market", ""))
