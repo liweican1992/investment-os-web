@@ -1170,6 +1170,28 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
         if not run_dir:
             continue
         if record.get("status") == "running":
+            result_path = resolve_report_file(run_dir)
+            events_path = run_dir / "codex-events.jsonl"
+            events = events_path.read_text(encoding="utf-8", errors="replace") if events_path.is_file() else ""
+            # Codex can finish its turn and write --output-last-message before a
+            # descendant process releases inherited stdout/stderr handles.  When
+            # the server is restarted in that narrow state, preserve the valid
+            # archive instead of incorrectly marking the completed run failed.
+            if result_path and '"type":"turn.completed"' in events:
+                execution_path = run_dir / "execution.json"
+                execution = read_json(execution_path, {})
+                execution.update({"status": "completed", "exit_code": 0, "completed_at": now(), "recovered_after_restart": True})
+                record.update({
+                    "status": "completed",
+                    "completed_at": now(),
+                    "status_detail": "已检测到 Codex 完成事件和归档报告；服务重启后已恢复完成状态。",
+                    "result_file": str(result_path.relative_to(paths["root"])),
+                    "error_summary": classify_execution_error("", "completed"),
+                })
+                with WRITE_LOCK:
+                    write_json(execution_path, execution)
+                    write_json(run_dir / "record.json", record)
+                continue
             record.update({
                 "status": "failed",
                 "completed_at": now(),
@@ -1233,15 +1255,32 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     try:
         if not executable:
             raise FileNotFoundError("未找到 codex 命令；请安装并登录 Codex CLI 后重试。")
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
-        events_path.write_text(completed.stdout or "", encoding="utf-8")
-        stdout_path.write_text(completed.stdout or "", encoding="utf-8")
-        stderr_path.write_text(completed.stderr or "", encoding="utf-8")
-        execution.update({"exit_code": completed.returncode, "status": "completed" if completed.returncode == 0 else "failed"})
-        if completed.returncode != 0:
-            raise RuntimeError((completed.stderr or completed.stdout or "Codex 未返回错误详情").strip()[-1600:])
+        # Write directly to files instead of capture_output.  Codex may launch
+        # short-lived helper processes; if one inherits a pipe, communicate()
+        # can wait forever after the main CLI process has already completed.
+        with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open("w", encoding="utf-8") as stderr_file:
+            process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file, text=True, start_new_session=True)
+            deadline = time.monotonic() + 900
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        process.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    raise subprocess.TimeoutExpired(command, 900)
+                time.sleep(0.25)
+        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+        events_path.write_text(stdout, encoding="utf-8")
+        execution.update({"exit_code": process.returncode, "status": "completed" if process.returncode == 0 else "failed"})
+        if process.returncode != 0:
+            raise RuntimeError((stderr or stdout or "Codex 未返回错误详情").strip()[-1600:])
         if not result_path.exists():
-            result_path.write_text(completed.stdout or "Codex 未返回可保存的分析内容。", encoding="utf-8")
+            result_path.write_text(stdout or "Codex 未返回可保存的分析内容。", encoding="utf-8")
         completed_detail = "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         record.update({"status": "completed", "completed_at": now(), "status_detail": completed_detail, "result_file": str(result_path.relative_to(paths["root"]))})
     except subprocess.TimeoutExpired as exc:
@@ -1346,7 +1385,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def send_rendered_report(self, result_path: Path, record: dict[str, Any]) -> None:
+    def send_rendered_report(self, result_path: Path, record: dict[str, Any], embedded: bool = False) -> None:
         content = result_path.read_text(encoding="utf-8", errors="replace")
         if result_path.suffix.lower() in {".html", ".htm"}:
             self.send_html(content, sandbox=True)
@@ -1354,7 +1393,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         title = escape(f"{record.get('market', '')} {record.get('analysis_type', 'analysis')}")
         article = render_markdown(content)
         style = """body{margin:0;background:#f7f3ea;color:#10231f;font:16px/1.8 -apple-system,BlinkMacSystemFont,'Noto Serif SC',serif}main{max-width:980px;margin:0 auto;padding:38px 24px 80px}header{border-bottom:1px solid #10231f;padding-bottom:18px;margin-bottom:26px}header a,a{color:#d84f23;text-underline-offset:3px}header a{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}header h1{font:700 30px/1.25 Georgia,'Noto Serif SC',serif;margin:10px 0 0}.markdown-body h1,.markdown-body h2,.markdown-body h3{font-family:Georgia,'Noto Serif SC',serif;line-height:1.35;margin:1.8em 0 .65em}.markdown-body h1{font-size:30px;border-bottom:1px solid #d9d2c5;padding-bottom:.35em}.markdown-body h2{font-size:23px}.markdown-body h3{font-size:19px}.markdown-body p{margin:1em 0}.markdown-body ul,.markdown-body ol{padding-left:1.5em}.markdown-body li{margin:.32em 0}.markdown-body code{background:#e8e2d6;border-radius:3px;padding:.12em .32em;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}.markdown-body pre{background:#10231f;color:#eef1e9;padding:16px;overflow:auto}.markdown-body pre code{background:transparent;padding:0;color:inherit}.markdown-body blockquote{margin:1.2em 0;padding:.5em 1em;border-left:3px solid #e45d2f;background:#f0eadf;color:#4c5a53}.table-wrap{overflow:auto;margin:1.2em 0}table{border-collapse:collapse;min-width:640px;width:100%;font-size:14px}th,td{border:1px solid #d9d2c5;padding:8px 10px;text-align:left;vertical-align:top}th{background:#e9e3d8;font-weight:700}hr{border:0;border-top:1px solid #d9d2c5;margin:2em 0}"""
-        page = f"<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} · Investment OS</title><style>{style}</style><main><header><a href=\"/\">← 返回工作台</a><h1>归档分析报告</h1></header><article class=\"markdown-body\">{article}</article></main></html>"
+        back_link = "" if embedded else '<a href="/" target="_top">← 返回工作台</a>'
+        page = f"<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} · Investment OS</title><style>{style}</style><main><header>{back_link}<h1>归档分析报告</h1></header><article class=\"markdown-body\">{article}</article></main></html>"
         self.send_html(page)
 
     def read_body(self) -> dict[str, Any]:
@@ -1427,7 +1467,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 if not result_path:
                     self.send_json({"error": "该任务尚无可打开的分析文件"}, HTTPStatus.NOT_FOUND)
                     return
-                self.send_rendered_report(result_path, read_json(run_dir / "record.json", {}))
+                self.send_rendered_report(result_path, read_json(run_dir / "record.json", {}), embedded=query.get("embed", [""])[0] == "1")
                 return
             if parsed.path.startswith("/api/analyses/") and parsed.path.endswith("/file"):
                 analysis_id = parsed.path.rsplit("/", 2)[-2]
