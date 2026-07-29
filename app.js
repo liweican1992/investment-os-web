@@ -567,7 +567,7 @@ async function showAnalysis(id) {
     const resultMeta = data.result_meta || {};
     const researchData = data.research_data || {};
     const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : "运行中或旧记录";
-    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "结果元数据", "research-sources.md": "外部来源核验", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
+    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "结果元数据", "research-sources.md": "外部来源核验", "summary.md": "CLI 交付摘要", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
     const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
     const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
     const sources = resultMeta.research_sources || researchData.sources || {};
@@ -575,12 +575,13 @@ async function showAnalysis(id) {
     const errorSummary = resultMeta.error_summary || record.error_summary || {};
     const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
     const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 调用历史 <span>${escapeHtml(execution.status || "已归档")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于调用历史功能之前，未保存 CLI 原始日志。</p>`;
-    const taskActions = record.status === "queued" ? `<div class="task-actions"><button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button></div>` : ["failed", "blocked"].includes(record.status) ? `<div class="task-actions"><button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button></div>` : "";
+    const taskActions = record.status === "queued" ? `<div class="task-actions"><button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button></div>` : data.report_is_summary ? `<div class="task-error"><b>完整报告未归档</b><span>这条旧任务只保留了 CLI 最终摘要。可用同一份冻结输入重新生成完整报告，不会刷新或修改组合事实。</span></div><div class="task-actions"><button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button></div>` : ["failed", "blocked"].includes(record.status) ? `<div class="task-actions"><button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button></div>` : "";
     const liveNote = record.status === "running" ? "分析仍在进行中；以下为当前可用内容。" : "";
-    const content = data.has_result ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告预览" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
+    const content = data.has_result && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告预览" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(liveNote ? `${liveNote}\n\n${data.result || record.status_detail}` : data.result || record.status_detail || "尚未生成研究结果。").replace(/\n/g, "<br />")}</p>`;
     $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${taskActions}${executionPanel}${content}`;
     $("[data-cancel-analysis]")?.addEventListener("click", () => cancelAnalysis(record.id));
     $("[data-retry-analysis]")?.addEventListener("click", () => retryAnalysis(record.id));
+    $("[data-regenerate-analysis]")?.addEventListener("click", () => regenerateAnalysis(record.id));
     renderHistory();
   } catch (error) { toast(error.message); }
 }
@@ -598,6 +599,15 @@ async function retryAnalysis(id) {
   try {
     const result = await api(`/api/analyses/${encodeURIComponent(id)}/retry`, { method: "POST", body: "{}" });
     toast("已使用原冻结输入创建一次安全重试");
+    await loadAll();
+    await showAnalysis(result.record.id);
+  } catch (error) { toast(error.message); }
+}
+
+async function regenerateAnalysis(id) {
+  try {
+    const result = await api(`/api/analyses/${encodeURIComponent(id)}/regenerate`, { method: "POST", body: "{}" });
+    toast("已使用原冻结输入创建完整报告重生成任务");
     await loadAll();
     await showAnalysis(result.record.id);
   } catch (error) { toast(error.message); }

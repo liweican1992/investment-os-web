@@ -1070,12 +1070,13 @@ def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], d
     return snapshot, portfolio
 
 
-def create_prompt(record: dict[str, Any], context_file: Path, research_sources_file: Path | None = None) -> str:
+def create_prompt(record: dict[str, Any], context_file: Path, research_sources_file: Path | None = None, result_file: Path | None = None) -> str:
     labels = {"morning": "晨报", "close-review": "收盘复盘", "research": "单股深度研究"}
     market_label = "A 股" if record["market"] == "a-share" else "美股"
     target = record.get("target") or "真实持仓与观察池"
     extra = record.get("notes") or "无额外说明。"
     mode = RESEARCH_MODES.get(str(record.get("research_mode", "deep")), RESEARCH_MODES["deep"])
+    archive_file = result_file or context_file.with_name("result.md")
     if record["market"] == "a-share" and record["analysis_type"] == "close-review":
         return f"""这是一次网页工作台的 A 股真实持仓收盘复盘，不是通用摘要。
 
@@ -1090,6 +1091,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 3. 不执行 `decision_journal`、不追加外部 CSV、不修改网页持仓或观察池。网页分析目录中的 `context.json` 与 `result.md` 已是不可覆盖档案。
 4. 账面浮盈亏只在成本有效时计算；没有逐标的前收时，不得把相对成本变化写成今日盈亏。观察池没有当日价格时，不得声称触发或未触发。
 5. 输出严格采用 Skill 的固定结构，且每项判断标为“事实 / 判断 / 待验证条件”。报告末尾的“工作流执行记录”要写明使用的 Skill 与冻结快照路径。
+6. 完整 Markdown 正文必须在执行过程中写入 `{archive_file}`。最终聊天回复只提供一句交付摘要；该摘要会由 CLI 单独归档，绝不能覆盖完整报告。
 
 仅供个人研究，不构成投资建议。"""
     research_instruction = ""
@@ -1118,6 +1120,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 2. 严格区分“事实 / 判断 / 待验证条件”，不编造价格、公告、仓位或收益。
 3. 输出适合保存到分析档案的 Markdown：执行摘要、逐标的要点、风险、下一步条件化纪律、数据局限。
 4. 不执行交易，不修改持仓或观察池文件；如建议动作，只表达为条件化研究结论。
+5. 完整 Markdown 正文必须在执行过程中写入 `{archive_file}`。最终聊天回复只提供一句交付摘要；该摘要会由 CLI 单独归档，绝不能覆盖完整报告。
 """
 
 
@@ -1204,7 +1207,7 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
             enqueue_analysis(paths, run_dir)
 
 
-def codex_command(executable: str, workspace: Path, result_path: Path, prompt: str, analysis_type: str) -> list[str]:
+def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: str, analysis_type: str) -> list[str]:
     """Build the exact Codex invocation so research-only permissions stay auditable."""
     command = [executable, "exec", "--json", "--skip-git-repo-check", "--cd", str(workspace)]
     if analysis_type == "research":
@@ -1214,12 +1217,13 @@ def codex_command(executable: str, workspace: Path, result_path: Path, prompt: s
             "--config", "sandbox_workspace_write.network_access=true",
             "--config", 'web_search="live"',
         ])
-    return command + ["--output-last-message", str(result_path), prompt]
+    return command + ["--output-last-message", str(summary_path), prompt]
 
 
 def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, Any]) -> None:
     record_path = run_dir / "record.json"
     result_path = run_dir / "result.md"
+    summary_path = run_dir / "summary.md"
     context_path = run_dir / "context.json"
     prompt_path = run_dir / "prompt.md"
     execution_path = run_dir / "execution.json"
@@ -1235,8 +1239,8 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         write_json(record_path, record)
 
     executable = shutil.which("codex")
-    prompt = create_prompt(record, context_path, research_sources_path)
-    command = codex_command(executable, paths["root"], result_path, prompt, record["analysis_type"]) if executable else []
+    prompt = create_prompt(record, context_path, research_sources_path, result_path)
+    command = codex_command(executable, paths["root"], summary_path, prompt, record["analysis_type"]) if executable else []
     execution = {
         "schema": "investment-os/codex-execution-v1",
         "started_at": record["started_at"],
@@ -1247,6 +1251,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         "event_file": events_path.name,
         "stdout_file": stdout_path.name,
         "stderr_file": stderr_path.name,
+        "summary_file": summary_path.name,
     }
     started = time.monotonic()
     with WRITE_LOCK:
@@ -1280,7 +1285,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         if process.returncode != 0:
             raise RuntimeError((stderr or stdout or "Codex 未返回错误详情").strip()[-1600:])
         if not result_path.exists():
-            result_path.write_text(stdout or "Codex 未返回可保存的分析内容。", encoding="utf-8")
+            raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
         completed_detail = "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         record.update({"status": "completed", "completed_at": now(), "status_detail": completed_detail, "result_file": str(result_path.relative_to(paths["root"]))})
     except subprocess.TimeoutExpired as exc:
@@ -1453,7 +1458,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "日志路径不正确"}, HTTPStatus.NOT_FOUND)
                     return
                 run_dir = analysis_path(self.paths, parts[3])
-                allowed = {"context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "codex-events.jsonl", "stdout.log", "stderr.log"}
+                allowed = {"context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "codex-events.jsonl", "stdout.log", "stderr.log"}
                 filename = parts[5]
                 if not run_dir or filename not in allowed or not (run_dir / filename).is_file():
                     self.send_json({"error": "该运行暂无此日志"}, HTTPStatus.NOT_FOUND)
@@ -1486,9 +1491,17 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 result_path = resolve_report_file(run_dir)
                 is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
                 result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else "HTML 报告已生成，可点击“预览报告”查看当前内容。"
-                log_names = [name for name in ("context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
+                log_names = [name for name in ("context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
                 context = read_json(run_dir / "context.json", {})
-                self.send_json({"record": read_json(run_dir / "record.json", {}), "result": result, "has_result": bool(result_path), "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
+                record = read_json(run_dir / "record.json", {})
+                report_is_summary = bool(
+                    result_path
+                    and record.get("analysis_type") == "research"
+                    and result_path.stat().st_size < 2048
+                    and not (run_dir / "summary.md").is_file()
+                    and "已完成并准出" in result
+                )
+                self.send_json({"record": record, "result": result, "has_result": bool(result_path), "report_is_summary": report_is_summary, "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
                 return
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -1632,6 +1645,51 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     record.update({"status": "cancelled", "cancelled_at": now(), "status_detail": "任务已在队列中取消；冻结输入保留，未调用 Codex。"})
                     write_json(run_dir / "record.json", record)
                 self.send_json({"ok": True, "record": record})
+                return
+            if self.path.startswith("/api/analyses/") and self.path.endswith("/regenerate"):
+                analysis_id = self.path.rsplit("/", 2)[-2]
+                source_dir = analysis_path(self.paths, analysis_id)
+                if not source_dir:
+                    raise ValueError("未找到分析记录")
+                source_record = read_json(source_dir / "record.json", {})
+                source_result = resolve_report_file(source_dir)
+                source_text = source_result.read_text(encoding="utf-8", errors="replace") if source_result else ""
+                is_legacy_summary = bool(
+                    source_record.get("status") == "completed"
+                    and source_record.get("analysis_type") == "research"
+                    and source_result
+                    and source_result.stat().st_size < 2048
+                    and not (source_dir / "summary.md").is_file()
+                    and "已完成并准出" in source_text
+                )
+                if not is_legacy_summary:
+                    raise ValueError("仅可为缺少完整正文的旧深度研究重生成报告")
+                if source_record.get("regenerated_by"):
+                    raise ValueError("该旧任务已创建过完整报告重生成任务，请查看对应的新记录")
+                source_context = read_json(source_dir / "context.json", {})
+                if not source_context:
+                    raise ValueError("该任务缺少冻结输入，无法重生成完整报告")
+                run_id = uuid.uuid4().hex[:12]
+                run_dir = self.paths["analyses"] / today() / run_id
+                run_dir.mkdir(parents=True, exist_ok=False)
+                record = {
+                    **{key: source_record.get(key, "") for key in ("market", "analysis_type", "research_mode", "research_mode_label", "research_bundle_id", "target", "notes")},
+                    "id": run_id,
+                    "created_at": now(),
+                    "queued_at": now(),
+                    "status": "queued",
+                    "status_detail": f"正在使用 {analysis_id} 的冻结输入重生成完整报告，等待本机 Codex 执行。",
+                    "regenerated_from": analysis_id,
+                    "execution_profile": execution_profile(str(source_record.get("analysis_type", ""))),
+                }
+                regenerate_context = {**source_context, "request": record, "regenerated_at": now(), "source_run_id": analysis_id}
+                source_record["regenerated_by"] = run_id
+                with WRITE_LOCK:
+                    write_json(source_dir / "record.json", source_record)
+                    write_json(run_dir / "record.json", record)
+                    write_json(run_dir / "context.json", regenerate_context)
+                enqueue_analysis(self.paths, run_dir)
+                self.send_json({"ok": True, "record": record}, HTTPStatus.ACCEPTED)
                 return
             if self.path.startswith("/api/analyses/") and self.path.endswith("/retry"):
                 analysis_id = self.path.rsplit("/", 2)[-2]
