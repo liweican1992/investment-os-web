@@ -45,9 +45,22 @@ async function api(path, options = {}) {
 
 function toast(message) { const root = $("#toast"); root.textContent = message; root.classList.add("show"); setTimeout(() => root.classList.remove("show"), 2800); }
 
+function activeView() {
+  return document.querySelector(".view.active")?.id?.replace("view-", "") || "overview";
+}
+
+function updateGlobalRefreshControl(view = activeView()) {
+  const button = $("#refresh-all");
+  const isHistory = view === "history";
+  const label = isHistory ? "刷新分析任务状态" : "刷新 A 股和美股行情并重新载入数据";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+}
+
 function showView(view) {
   document.querySelectorAll(".view").forEach((node) => node.classList.toggle("active", node.id === `view-${view}`));
   document.querySelectorAll("[data-view]").forEach((node) => node.classList.toggle("active", node.dataset.view === view));
+  updateGlobalRefreshControl(view);
   if (view === "portfolio") loadMarket();
   if (view === "history") renderHistory();
   if (view === "studio") renderLiveAnalyses();
@@ -274,6 +287,24 @@ async function refreshAllMarketQuotes() {
     button.disabled = false;
     button.textContent = "↻";
   }
+}
+
+async function refreshAnalysisStatus() {
+  const button = $("#refresh-all");
+  button.disabled = true;
+  button.textContent = "…";
+  try {
+    await loadAll();
+    if (state.selectedAnalysis) await showAnalysis(state.selectedAnalysis);
+    toast("分析任务状态已刷新");
+  } finally {
+    button.disabled = false;
+    button.textContent = "↻";
+  }
+}
+
+function refreshGlobalControl() {
+  return activeView() === "history" ? refreshAnalysisStatus() : refreshAllMarketQuotes();
 }
 
 function updateAnalysisForm() {
@@ -590,10 +621,11 @@ $("#analysis-type").addEventListener("change", updateAnalysisForm);
 $("#analysis-market").addEventListener("change", updateAnalysisForm);
 $("#research-mode").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
-$("#refresh-all").addEventListener("click", refreshAllMarketQuotes);
+$("#refresh-all").addEventListener("click", refreshGlobalControl);
 $("#history-market").addEventListener("change", renderHistory);
 $("#history-status").addEventListener("change", renderHistory);
 document.querySelectorAll("[data-quick]").forEach((button) => button.addEventListener("click", () => { const [market, type] = button.dataset.quick.split(":"); $("#analysis-market").value = market; $("#analysis-type").value = type; updateAnalysisForm(); showView("studio"); }));
 updateAnalysisForm();
+updateGlobalRefreshControl();
 loadAll();
 setInterval(() => { if (["studio", "history"].some((view) => $(`#view-${view}`).classList.contains("active"))) loadAll(); }, 10000);
