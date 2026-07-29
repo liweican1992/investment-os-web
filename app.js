@@ -99,7 +99,8 @@ function positionRow(item, index) {
 }
 
 function watchCard(item, index) {
-  return `<article class="watch-card" data-watch-index="${index}"><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button><h3><input data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><span><input data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></span></h3><label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
+  const marketTag = state.market === "a-share" ? "A 股" : "US";
+  return `<article class="watch-card" data-watch-index="${index}"><header class="watch-card-header"><input class="watch-name-input" aria-label="股票名称" data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><label class="watch-symbol-chip"><span>${marketTag}</span><input aria-label="证券代码" data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></label><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button></header><label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
 }
 
 function transactionRow(item) {
