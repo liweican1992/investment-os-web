@@ -29,6 +29,18 @@ APP_ROOT = Path(__file__).resolve().parent
 SEED_FILE = APP_ROOT / "data.json"
 WRITE_LOCK = threading.RLock()
 
+RESEARCH_MODES = {
+    "deep": {"label": "完整深度研究", "primary_skill": "investment-research", "supporting_skills": ["uzi"]},
+    "buy-check": {"label": "买入前检查", "primary_skill": "investment-checklist"},
+    "industry": {"label": "行业与产业链", "primary_skill": "industry-research"},
+    "earnings": {"label": "财报／公告解读", "primary_skill": "earnings-review"},
+    "news": {"label": "异动与新闻归因", "primary_skill": "news-pulse"},
+    "management": {"label": "管理层研究", "primary_skill": "management-deep-dive"},
+    "quality": {"label": "质量初筛", "primary_skill": "quality-screen"},
+    "thesis": {"label": "投资论文追踪", "primary_skill": "thesis-tracker"},
+    "dividend-bank": {"label": "A 股红利／银行专项", "primary_skill": "a-share-dividend-bank", "a_share_only": True},
+}
+
 
 def now() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -194,17 +206,23 @@ def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
     return sorted(records, key=lambda item: item.get("created_at", ""), reverse=True)
 
 
-def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "") -> dict[str, Any]:
+def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "") -> dict[str, Any]:
     """Describe exactly what the next analysis will freeze without writing anything."""
     if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
         raise ValueError("任务类型或市场不支持")
     target = target.strip()
+    mode_key = research_mode.strip() or "deep"
+    mode = RESEARCH_MODES.get(mode_key)
+    if analysis_type == "research" and not mode:
+        raise ValueError("研究方式不支持")
+    if analysis_type == "research" and mode and mode.get("a_share_only") and market != "a-share":
+        raise ValueError(f"{mode['label']}仅支持 A 股")
     data = get_market_data(paths, market)
     refresh_before_freeze = (market == "a-share" and analysis_type == "close-review") or (market == "us" and analysis_type == "morning")
     warnings: list[str] = []
     errors: list[str] = []
     if analysis_type == "research" and not target:
-        errors.append("单股深度研究需要填写目标标的。")
+        errors.append(f"{mode['label'] if mode else '单股深度研究'}需要填写目标。")
     if not data["positions"] and not data["watchlist"]:
         warnings.append("当前市场没有持仓或观察池；报告将只包含你填写的目标和备注。")
     if not data.get("last_quote_refresh") and not refresh_before_freeze:
@@ -215,6 +233,7 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
             for record in list_analyses(paths)
             if record.get("market") == market
             and record.get("analysis_type") == analysis_type
+            and str(record.get("research_mode", "deep")) == mode_key
             and str(record.get("target", "")).strip() == target
             and record.get("status") in {"queued", "running"}
         ),
@@ -247,6 +266,8 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "can_start": not errors,
         "market": market,
         "analysis_type": analysis_type,
+        "research_mode": mode_key if analysis_type == "research" else "",
+        "research_mode_label": mode["label"] if analysis_type == "research" and mode else "",
         "target": target,
         "positions_count": len(data["positions"]),
         "watchlist_count": len(data["watchlist"]),
@@ -714,6 +735,7 @@ def create_prompt(record: dict[str, Any], context_file: Path) -> str:
     market_label = "A 股" if record["market"] == "a-share" else "美股"
     target = record.get("target") or "真实持仓与观察池"
     extra = record.get("notes") or "无额外说明。"
+    mode = RESEARCH_MODES.get(str(record.get("research_mode", "deep")), RESEARCH_MODES["deep"])
     if record["market"] == "a-share" and record["analysis_type"] == "close-review":
         return f"""这是一次网页工作台的 A 股真实持仓收盘复盘，不是通用摘要。
 
@@ -730,12 +752,20 @@ def create_prompt(record: dict[str, Any], context_file: Path) -> str:
 5. 输出严格采用 Skill 的固定结构，且每项判断标为“事实 / 判断 / 待验证条件”。报告末尾的“工作流执行记录”要写明使用的 Skill 与冻结快照路径。
 
 仅供个人研究，不构成投资建议。"""
+    research_instruction = ""
+    if record["analysis_type"] == "research":
+        supporting = "、".join(f"${name}" for name in mode.get("supporting_skills", []))
+        research_instruction = f"""
+本次研究方式：{mode['label']}。
+必须先读取并严格遵循 `${mode['primary_skill']}`。{f'可按需要补充 {supporting}，但不要用泛化模板替代主 Skill。' if supporting else ''}
+"""
     return f"""你是本机投资工作台的分析执行器。请使用当前已安装、最适合任务的投资研究 Skills；优先使用 portfolio-intelligence-hub，并按需要调用其子 Skills。
 
 任务：为 {market_label} 生成{labels.get(record['analysis_type'], '投资分析')}。
 目标：{target}
 额外关注：{extra}
 数据快照文件：{context_file}
+{research_instruction}
 
 要求：
 1. 只把快照中的持仓、观察池及 `market_data.last_quote_refresh` 当作事实；后者包含已记录来源和时间的个股与指数行情。行情、新闻、公告请注明来源与时间，无法核实时明确缺口。
@@ -1066,6 +1096,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     market,
                     analysis_type,
                     str(body.get("target", "")),
+                    str(body.get("research_mode", "")),
                 )
                 if refreshed:
                     preflight["quotes_refreshed"] = True
@@ -1076,7 +1107,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 market = body.get("market", "a-share")
                 analysis_type = body.get("analysis_type", "morning")
                 target = str(body.get("target", "")).strip()
-                preflight = analysis_preflight(self.paths, market, analysis_type, target)
+                research_mode = str(body.get("research_mode", ""))
+                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode)
                 if not preflight["can_start"]:
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
@@ -1098,6 +1130,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "id": run_id,
                     "market": market,
                     "analysis_type": analysis_type,
+                    "research_mode": preflight["research_mode"],
+                    "research_mode_label": preflight["research_mode_label"],
                     "target": target,
                     "notes": str(body.get("notes", "")).strip(),
                     "created_at": now(),

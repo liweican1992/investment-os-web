@@ -8,6 +8,17 @@ const state = { dashboard: null, health: null, market: "a-share", marketData: nu
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
 const statusLabel = { queued: "等待分析", running: "分析中", completed: "已完成", failed: "失败", blocked: "待处理" };
+const researchModes = {
+  deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: "例如：600350 / 山东高速", searchable: true },
+  "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: "例如：601398 / 工商银行", searchable: true },
+  industry: { label: "行业与产业链", skill: "$industry-research", summary: "验证主题逻辑、梳理产业链，并筛选潜在受益标的。", targetLabel: "行业／主题", targetPlaceholder: "例如：AI 推理算力 / 高股息银行", searchable: false },
+  earnings: { label: "财报／公告解读", skill: "$earnings-review", summary: "聚焦最新财报、业绩预告或重大公告对投资论点的影响。", targetLabel: "公司／公告主体", targetPlaceholder: "例如：NVDA / 英伟达", searchable: true },
+  news: { label: "异动与新闻归因", skill: "$news-pulse", summary: "梳理事件时间线，判断股价异动是否触发论文重审。", targetLabel: "异动标的", targetPlaceholder: "例如：AAPL / 苹果", searchable: true },
+  management: { label: "管理层研究", skill: "$management-deep-dive", summary: "研究管理层能力、激励、治理与资本配置记录。", targetLabel: "目标公司", targetPlaceholder: "例如：MSFT / 微软", searchable: true },
+  quality: { label: "质量初筛", skill: "$quality-screen", summary: "用质量指标快速排除不符合长期投资标准的标的。", targetLabel: "待筛选标的", targetPlaceholder: "例如：600519 / 贵州茅台", searchable: true },
+  thesis: { label: "投资论文追踪", skill: "$thesis-tracker", summary: "复核已持仓或已研究标的的核心论点是否仍然成立。", targetLabel: "已研究／持仓标的", targetPlaceholder: "例如：QQQ / 纳斯达克 100 ETF", searchable: true },
+  "dividend-bank": { label: "A 股红利／银行专项", skill: "$a-share-dividend-bank", summary: "适用于银行及高分红标的：红利风格、除权填息与仓位纪律。", targetLabel: "A 股银行／红利标的", targetPlaceholder: "例如：601398 / 工商银行", searchable: true, aShareOnly: true },
+};
 
 const $ = (selector) => document.querySelector(selector);
 const escapeHtml = (value = "") => String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#039;", '"': "&quot;" })[char]);
@@ -183,11 +194,22 @@ function updateAnalysisForm() {
   const type = $("#analysis-type").value;
   const isResearch = type === "research";
   document.querySelectorAll("[data-analysis-input]").forEach((node) => { node.hidden = !isResearch; });
+  const market = $("#analysis-market").value;
+  const modeSelect = $("#research-mode");
+  [...modeSelect.options].forEach((option) => { option.disabled = option.dataset.aShareOnly === "true" && market !== "a-share"; });
+  if (modeSelect.selectedOptions[0]?.disabled) modeSelect.value = "deep";
+  modeSelect.disabled = !isResearch;
+  const mode = researchModes[modeSelect.value] || researchModes.deep;
   $("#analysis-target").required = isResearch;
   $("#analysis-target").disabled = !isResearch;
   $("#analysis-notes").disabled = !isResearch;
+  $("#analysis-target-label").textContent = mode.targetLabel;
+  $("#analysis-target").placeholder = mode.targetPlaceholder;
+  $("#search-analysis-target").hidden = !mode.searchable;
+  $("#analysis-target-help").textContent = mode.searchable ? "可按股票名称或代码搜索，选中后自动填写。" : "请填写行业、主题或产业链方向；该模式不需要选择单只股票。";
+  $("#research-mode-note").innerHTML = `<b>${mode.skill}</b> · ${mode.summary}`;
   const copy = isResearch
-    ? "填写目标标的与特别关注点后，系统会冻结该市场组合与观察池，再调用深度研究 Skills。"
+    ? `本次将优先调用 ${mode.skill}；填写目标与特别关注点后，系统会冻结该市场组合与观察池。`
     : type === "close-review"
       ? "确认后会刷新 A 股收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。"
       : "晨报会直接使用当前真实持仓、观察池和已保存行情快照，无需填写额外内容。";
@@ -347,7 +369,9 @@ function preflightFacts(preflight) {
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
   const frozenNote = preflight.quotes_refreshed ? "这份行情刚刚由网页自动获取。确认后会将它原样冻结并交给本机 Codex；复盘 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。复盘 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
-  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p></div>${preflightFacts(preflight)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button><button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
+  const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
+  const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
+  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button><button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
   $("#confirm-analysis")?.addEventListener("click", () => runAnalysis(payload));
 }
 
@@ -357,7 +381,7 @@ async function startAnalysis(event) {
   try {
     const analysisType = $("#analysis-type").value;
     const isResearch = analysisType === "research";
-    const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "" };
+    const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "", research_mode: isResearch ? $("#research-mode").value : "" };
     const refreshQuotes = payload.market === "a-share" && analysisType === "close-review";
     if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = "正在获取最新收盘行情…"; }
     const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes }) });
@@ -427,6 +451,8 @@ $("#save-market").addEventListener("click", saveMarket);
 $("#analysis-form").addEventListener("submit", startAnalysis);
 $("#search-analysis-target").addEventListener("click", () => showInstrumentSearchModal({ mode: "research", market: $("#analysis-market").value }));
 $("#analysis-type").addEventListener("change", updateAnalysisForm);
+$("#analysis-market").addEventListener("change", updateAnalysisForm);
+$("#research-mode").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
 $("#refresh-all").addEventListener("click", refreshAQuotes);
 $("#history-market").addEventListener("change", renderHistory);
