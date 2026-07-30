@@ -1591,6 +1591,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("市场或交易方向不正确")
                 if not symbol or quantity <= 0 or price <= 0 or fees < 0:
                     raise ValueError("请填写代码、正数数量、成交价，以及非负手续费")
+                if market == "a-share" and (quantity < 100 or abs(quantity / 100 - round(quantity / 100)) > 1e-9):
+                    raise ValueError("A 股成交数量须为 100 股起、且按 100 股递增")
                 with WRITE_LOCK:
                     portfolio_path = market_document(self.paths, market, "portfolio")
                     portfolio = read_json(portfolio_path, {"market": market, "positions": []})

@@ -448,14 +448,30 @@ function showInstrumentSearchModal({ mode = "watch", market = state.market } = {
 function showTransactionModal() {
   const existing = state.marketData?.positions || [];
   const options = existing.map((position) => `<option value="${escapeHtml(position.symbol || "")}" data-name="${escapeHtml(position.name || "")}">${escapeHtml(position.symbol || "")} · ${escapeHtml(position.name || "")}</option>`).join("");
-  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing"><option value="">手动填写新标的</option>${options}</select></label><label>代码<input name="symbol" required placeholder="例如：601398 / AAPL" /></label><label>名称<input name="name" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="0.000001" step="any" required /></label><label>成交价<input name="price" type="number" min="0.000001" step="any" required /></label><label>手续费<input name="fees" type="number" min="0" step="any" value="0" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${localDateTime()}" /></label><label class="full">备注<input name="note" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
+  const isAShare = state.market === "a-share";
+  const quantityMin = isAShare ? "100" : "1";
+  const quantityStep = isAShare ? "100" : "1";
+  const quantityHelp = isAShare ? "A 股每笔按 100 股起、100 股递增" : "美股按整股记录";
+  const priceStep = isAShare ? "0.001" : "0.01";
+  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing"><option value="">手动填写新标的</option>${options}</select><small>选择已有持仓会带入最新价快照；仍可手动改为实际成交价。</small></label><label>代码<input name="symbol" required placeholder="例如：601398 / AAPL" /></label><label>名称<input name="name" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="${quantityMin}" step="${quantityStep}" placeholder="${quantityMin}" required /><small>${quantityHelp}</small></label><label>成交价<input name="price" type="number" min="${priceStep}" step="${priceStep}" placeholder="选择标的后自动带入" required /><small>取最近保存的行情快照，可手动修改。</small></label><label>手续费<input name="fees" type="number" min="0" step="0.01" value="0" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${localDateTime()}" /></label><label class="full">备注<input name="note" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
+  const fillLatestPrice = (symbol) => {
+    const normalized = String(symbol || "").trim().toUpperCase();
+    if (!normalized) return;
+    const snapshotQuote = state.marketData?.last_quote_refresh?.quotes?.[normalized];
+    const position = existing.find((item) => String(item.symbol || "").trim().toUpperCase() === normalized);
+    const watch = (state.marketData?.watchlist || []).find((item) => String(item.symbol || "").trim().toUpperCase() === normalized);
+    const latest = Number(snapshotQuote?.close ?? position?.close ?? watch?.close);
+    if (Number.isFinite(latest) && latest > 0) $("#transaction-form").elements.price.value = String(latest);
+  };
   $("#transaction-existing").addEventListener("change", (event) => {
     const option = event.target.selectedOptions[0];
     if (!option?.value) return;
     const form = $("#transaction-form");
     form.elements.symbol.value = option.value;
     form.elements.name.value = option.dataset.name || "";
+    fillLatestPrice(option.value);
   });
+  $("#transaction-form").elements.symbol.addEventListener("change", (event) => fillLatestPrice(event.target.value));
   $("#transaction-form").addEventListener("submit", submitTransaction);
 }
 
