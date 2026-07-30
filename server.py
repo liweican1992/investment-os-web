@@ -360,8 +360,12 @@ def transactions_file(paths: dict[str, Path]) -> Path:
     return paths["journal"] / "transactions.jsonl"
 
 
-def list_transactions(paths: dict[str, Path], market: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-    """Read the append-only trading journal, tolerating an interrupted last line."""
+def deleted_transactions_file(paths: dict[str, Path]) -> Path:
+    return paths["journal"] / "deleted-transactions.jsonl"
+
+
+def transaction_journal_records(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    """Read active journal entries in their original write order."""
     records: list[dict[str, Any]] = []
     try:
         lines = transactions_file(paths).read_text(encoding="utf-8").splitlines()
@@ -372,10 +376,21 @@ def list_transactions(paths: dict[str, Path], market: str | None = None, limit: 
             item = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(item, dict) and (market is None or item.get("market") == market):
+        if isinstance(item, dict):
             records.append(item)
+    return records
+
+
+def list_transactions(paths: dict[str, Path], market: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    """List active journal entries and identify the safe-to-reverse entry per symbol."""
+    all_records = transaction_journal_records(paths)
+    newest_by_instrument: dict[tuple[str, str], str] = {}
+    for item in all_records:
+        key = (str(item.get("market", "")), str(item.get("symbol", "")).upper())
+        newest_by_instrument[key] = str(item.get("id", ""))
+    records = [item for item in all_records if market is None or item.get("market") == market]
     records.sort(key=lambda item: (str(item.get("traded_at", "")), str(item.get("recorded_at", ""))), reverse=True)
-    return records[:limit]
+    return [{**item, "can_reverse": newest_by_instrument.get((str(item.get("market", "")), str(item.get("symbol", "")).upper())) == str(item.get("id", ""))} for item in records[:limit]]
 
 
 def append_transaction(paths: dict[str, Path], record: dict[str, Any]) -> None:
@@ -383,6 +398,95 @@ def append_transaction(paths: dict[str, Path], record: dict[str, Any]) -> None:
     journal.parent.mkdir(parents=True, exist_ok=True)
     with journal.open("a", encoding="utf-8") as output:
         output.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def archive_deleted_transaction(paths: dict[str, Path], trade: dict[str, Any], restored_position: dict[str, Any] | None) -> None:
+    archive = deleted_transactions_file(paths)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"event": "transaction-deleted", "deleted_at": now(), "trade": trade, "restored_position": restored_position}
+    with archive.open("a", encoding="utf-8") as output:
+        output.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def remove_transaction_from_journal(paths: dict[str, Path], trade_id: str) -> bool:
+    """Atomically remove one valid entry without discarding malformed recovery lines."""
+    journal = transactions_file(paths)
+    try:
+        lines = journal.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return False
+    kept: list[str] = []
+    removed = False
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+            continue
+        if isinstance(item, dict) and str(item.get("id", "")) == trade_id and not removed:
+            removed = True
+            continue
+        kept.append(line)
+    if not removed:
+        return False
+    temporary = journal.with_suffix(journal.suffix + ".tmp")
+    temporary.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    temporary.replace(journal)
+    return True
+
+
+def restore_position_before_trade(portfolio: dict[str, Any], trade: dict[str, Any]) -> dict[str, Any] | None:
+    """Restore one symbol to the exact quantity/cost state immediately before its latest trade."""
+    symbol = str(trade.get("symbol", "")).strip().upper()
+    before_quantity = value_number(trade.get("before_quantity"))
+    after_quantity = value_number(trade.get("after_quantity"))
+    quantity = value_number(trade.get("quantity"))
+    price = value_number(trade.get("price"))
+    fees = value_number(trade.get("fees"))
+    positions = portfolio.get("positions", [])
+    position_index = next((index for index, item in enumerate(positions) if str(item.get("symbol", "")).strip().upper() == symbol), None)
+    current = dict(positions[position_index]) if position_index is not None else None
+    current_quantity = value_number(current.get("quantity")) if current else 0.0
+    if abs(current_quantity - after_quantity) > 1e-6:
+        raise ValueError("当前持仓数量已不是该流水写入后的数量，无法安全恢复；请先核对后续交易或手工改动。")
+    if trade.get("side") == "buy" and before_quantity <= 0:
+        if position_index is not None:
+            positions.pop(position_index)
+        return None
+    if trade.get("side") == "buy":
+        stored_cost = trade.get("cost_before")
+        if stored_cost is None:
+            cost_after = value_number(trade.get("cost_after"))
+            if before_quantity <= 0 or cost_after <= 0:
+                raise ValueError("该旧买入流水缺少恢复成本所需信息，无法安全删除。")
+            cost_before = ((cost_after * after_quantity) - (quantity * price) - fees) / before_quantity
+        else:
+            cost_before = value_number(stored_cost)
+    elif trade.get("side") == "sell":
+        cost_before = value_number(trade.get("cost_before") if trade.get("cost_before") is not None else trade.get("cost_after"))
+    else:
+        raise ValueError("交易方向无效，无法恢复持仓")
+    if trade.get("market") == "a-share":
+        three_decimal_cost = round(cost_before, 3)
+        if abs(cost_before - three_decimal_cost) <= 1.1e-6:
+            cost_before = three_decimal_cost
+    quote = (portfolio.get("last_quote_refresh") or {}).get("quotes", {}).get(symbol, {})
+    close = value_number((current or {}).get("close")) or value_number(quote.get("close")) or price
+    restored = current or {"symbol": symbol, "name": str(trade.get("name", "")).strip() or symbol}
+    restored["symbol"] = symbol
+    restored["name"] = restored.get("name") or str(trade.get("name", "")).strip() or symbol
+    restored["quantity"] = round(before_quantity, 6)
+    restored["cost"] = round(cost_before, 6)
+    restored["close"] = round(close, 6)
+    restored["market_value"] = round(close * before_quantity, 2)
+    if quote:
+        restored["quote_asof"] = f"{quote.get('date', '')} {quote.get('time', '')}".strip()
+        restored["quote_provider"] = quote.get("provider", restored.get("quote_provider"))
+    if position_index is None:
+        positions.append(restored)
+    else:
+        positions[position_index] = restored
+    return restored
 
 
 def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
@@ -1649,6 +1753,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                         "note": note,
                         "before_quantity": before_quantity,
                         "after_quantity": after_quantity,
+                        "cost_before": round(before_cost, 6) if before_quantity else None,
                         "cost_after": round(after_cost, 6) if after_quantity else None,
                         "realized_pnl": realized_pnl,
                     }
@@ -1845,6 +1950,42 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        transaction_prefix = "/api/transactions/"
+        if parsed.path.startswith(transaction_prefix) and parsed.path.count("/") == 3:
+            trade_id = parsed.path[len(transaction_prefix):]
+            if not re.fullmatch(r"trade-[a-z0-9-]+", trade_id):
+                self.send_json({"error": "交易流水标识不合法"}, HTTPStatus.BAD_REQUEST)
+                return
+            with WRITE_LOCK:
+                records = transaction_journal_records(self.paths)
+                record_index = next((index for index, item in enumerate(records) if str(item.get("id", "")) == trade_id), None)
+                if record_index is None:
+                    self.send_json({"error": "未找到交易流水"}, HTTPStatus.NOT_FOUND)
+                    return
+                trade = records[record_index]
+                market = str(trade.get("market", ""))
+                symbol = str(trade.get("symbol", "")).strip().upper()
+                if market not in {"a-share", "us"} or not symbol:
+                    self.send_json({"error": "交易流水缺少有效市场或代码，无法安全删除"}, HTTPStatus.BAD_REQUEST)
+                    return
+                has_later_trade = any(
+                    str(item.get("market", "")) == market and str(item.get("symbol", "")).strip().upper() == symbol
+                    for item in records[record_index + 1:]
+                )
+                if has_later_trade:
+                    self.send_json({"error": "只能删除该标的最新一笔流水；请先处理更晚的交易，避免恢复后续持仓状态出错。"}, HTTPStatus.CONFLICT)
+                    return
+                portfolio_path = market_document(self.paths, market, "portfolio")
+                portfolio = read_json(portfolio_path, {"market": market, "positions": []})
+                restored_position = restore_position_before_trade(portfolio, trade)
+                portfolio["market"] = market
+                portfolio["updated_at"] = now()
+                write_json(portfolio_path, portfolio)
+                if not remove_transaction_from_journal(self.paths, trade_id):
+                    raise ValueError("交易流水删除失败；持仓已恢复但原流水仍保留，请刷新后重试或检查本机文件")
+                archive_deleted_transaction(self.paths, trade, restored_position)
+            self.send_json({"ok": True, "deleted_trade_id": trade_id, "restored_position": restored_position})
+            return
         prefix = "/api/analyses/"
         if not parsed.path.startswith(prefix) or parsed.path.count("/") != 3:
             self.send_json({"error": "未知接口"}, HTTPStatus.NOT_FOUND)

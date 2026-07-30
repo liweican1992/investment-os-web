@@ -193,7 +193,8 @@ function transactionRow(item) {
   const direction = isBuy ? "买入" : "卖出";
   const realized = Number(item.realized_pnl);
   const realizedText = Number.isFinite(realized) ? `已实现 ${realized >= 0 ? "+" : ""}${number(realized)}` : "更新持仓成本";
-  return `<article class="transaction-row ${isBuy ? "buy" : "sell"}"><div class="transaction-side">${direction}</div><div><b>${escapeHtml(item.name || item.symbol || "未命名标的")}</b><span>${escapeHtml(item.symbol || "—")} · ${escapeHtml(item.traded_at || item.recorded_at || "—")}</span></div><div class="transaction-numbers"><b>${number(item.quantity)} × ${number(item.price)}</b><span>${escapeHtml(realizedText)}${item.note ? ` · ${escapeHtml(item.note)}` : ""}</span></div></article>`;
+  const reverseAction = item.can_reverse ? `<button class="transaction-reverse" data-reverse-transaction="${escapeHtml(item.id)}">删除并恢复持仓</button>` : "";
+  return `<article class="transaction-row ${isBuy ? "buy" : "sell"}"><div class="transaction-side">${direction}</div><div><b>${escapeHtml(item.name || item.symbol || "未命名标的")}</b><span>${escapeHtml(item.symbol || "—")} · ${escapeHtml(item.traded_at || item.recorded_at || "—")}</span></div><div class="transaction-numbers"><b>${number(item.quantity)} × ${number(item.price)}</b><span>${escapeHtml(realizedText)}${item.note ? ` · ${escapeHtml(item.note)}` : ""}</span>${reverseAction}</div></article>`;
 }
 
 async function loadMarket() {
@@ -217,6 +218,7 @@ function renderMarketEditor() {
   $("#watch-editor").innerHTML = watchlist.length ? watchlist.map(watchCard).join("") : `<article class="watch-card"><h3>观察池为空</h3><p>添加你想持续跟踪、但尚未持有的标的及其条件。</p></article>`;
   const trades = state.marketData?.recent_transactions || [];
   $("#transaction-feed").innerHTML = trades.length ? trades.map(transactionRow).join("") : `<div class="transaction-empty">尚无交易流水。记录第一笔买卖后，系统会自动同步真实持仓数量与成本。</div>`;
+  document.querySelectorAll("[data-reverse-transaction]").forEach((button) => button.addEventListener("click", () => reverseTransaction(button.dataset.reverseTransaction)));
   document.querySelectorAll("[data-remove-position]").forEach((button) => button.addEventListener("click", () => {
     const removed = state.marketData.positions.splice(Number(button.dataset.removePosition), 1)[0];
     renderMarketEditor();
@@ -491,6 +493,25 @@ async function submitTransaction(event) {
   } catch (error) {
     toast(error.message);
     submit.disabled = false;
+  }
+}
+
+async function reverseTransaction(id) {
+  const trade = (state.marketData?.recent_transactions || []).find((item) => item.id === id);
+  if (!trade) return;
+  const direction = trade.side === "buy" ? "买入" : "卖出";
+  const confirmed = window.confirm(`确定删除这笔“${direction} ${trade.name || trade.symbol} ${number(trade.quantity)}”的流水吗？\n\n系统会把该标的真实持仓恢复到这笔交易前的数量与成本。仅可处理该标的最新一笔流水；原始内容会保留在本机删除审计记录中。`);
+  if (!confirmed) return;
+  const button = document.querySelector(`[data-reverse-transaction="${CSS.escape(id)}"]`);
+  if (button) { button.disabled = true; button.textContent = "正在恢复…"; }
+  try {
+    const result = await api(`/api/transactions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const quantity = result.restored_position?.quantity ?? 0;
+    toast(`流水已删除，真实持仓已恢复为 ${number(quantity)} 股`);
+    await loadMarket();
+  } catch (error) {
+    if (button) { button.disabled = false; button.textContent = "删除并恢复持仓"; }
+    toast(error.message);
   }
 }
 
