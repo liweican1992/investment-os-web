@@ -1074,6 +1074,72 @@ def refresh_a_share_quotes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict
     return snapshot, portfolio
 
 
+def yahoo_daily_close_pair(result: dict[str, Any]) -> tuple[float, float] | None:
+    """Return the last two valid daily closes from a Yahoo chart response.
+
+    Yahoo's `regularMarketPreviousClose` occasionally refers to a different
+    session than the `regularMarketPrice` returned by the same response.  A
+    day-change must use two adjacent daily bars instead of mixing those meta
+    fields.
+    """
+    indicators = result.get("indicators") or {}
+    quote_sets = indicators.get("quote") or []
+    series = quote_sets[0].get("close") if quote_sets and isinstance(quote_sets[0], dict) else []
+    closes: list[float] = []
+    for raw in series or []:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            closes.append(value)
+    return (closes[-1], closes[-2]) if len(closes) >= 2 else None
+
+
+def yahoo_chart_quote(result: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a Yahoo chart response without mixing price-session bases."""
+    meta = result.get("meta") or {}
+    pair = yahoo_daily_close_pair(result)
+    if pair:
+        latest_daily, previous_daily = pair
+        # Preserve a same-session regular price when it agrees with the last
+        # daily bar.  Otherwise use the daily close pair together, which is
+        # safer than combining a live/stale meta price with a different-day
+        # `regularMarketPreviousClose`.
+        raw_regular = meta.get("regularMarketPrice")
+        try:
+            regular = float(raw_regular)
+        except (TypeError, ValueError):
+            regular = None
+        tolerance = max(0.02, latest_daily * 0.001)
+        if regular is not None and regular > 0 and abs(regular - latest_daily) <= tolerance:
+            close = regular
+            previous_close = previous_daily
+            basis = "yahoo-adjacent-daily-bars"
+        else:
+            close = latest_daily
+            previous_close = previous_daily
+            basis = "yahoo-adjacent-daily-bars-fallback"
+        return {
+            "close": close,
+            "previous_close": previous_close,
+            "change_pct": round((close / previous_close - 1) * 100, 2),
+            "change_basis": basis,
+        }
+    close = meta.get("regularMarketPrice") or meta.get("previousClose")
+    previous_close = meta.get("chartPreviousClose") or meta.get("previousClose")
+    if close is None or previous_close in (None, 0):
+        raise ValueError("价格字段或相邻日线收盘不完整")
+    close_value = float(close)
+    previous_value = float(previous_close)
+    return {
+        "close": close_value,
+        "previous_close": previous_value,
+        "change_pct": round((close_value / previous_value - 1) * 100, 2),
+        "change_basis": "yahoo-meta-fallback",
+    }
+
+
 def fetch_us_market_indexes() -> dict[str, Any]:
     """Fetch broad US indexes from Yahoo's public chart endpoint; no API key required."""
     index_specs = {"标普 500": "%5EGSPC", "纳斯达克综合": "%5EIXIC", "道琼斯工业": "%5EDJI", "罗素 2000": "%5ERUT"}
@@ -1087,17 +1153,10 @@ def fetch_us_market_indexes() -> dict[str, Any]:
             )
             payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
             result = payload.get("chart", {}).get("result", [])[0] or {}
-            meta = result.get("meta", {})
-            close = meta.get("regularMarketPrice") or meta.get("previousClose")
-            previous_close = meta.get("chartPreviousClose") or meta.get("previousClose")
-            if close is None or previous_close in (None, 0):
-                raise ValueError("价格字段不完整")
-            close_value = float(close)
-            previous_value = float(previous_close)
+            quote = yahoo_chart_quote(result)
             indexes[label] = {
-                "close": close_value,
-                "change": round(close_value - previous_value, 4),
-                "change_pct": round((close_value / previous_value - 1) * 100, 2),
+                **quote,
+                "change": round(quote["close"] - quote["previous_close"], 4),
                 "provider": "yahoo-finance",
             }
         except Exception as exc:  # noqa: BLE001
@@ -1127,17 +1186,10 @@ def fetch_us_market(symbols: list[str]) -> dict[str, Any]:
             payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
             result = payload.get("chart", {}).get("result", [])[0] or {}
             meta = result.get("meta", {})
-            close = meta.get("regularMarketPrice") or meta.get("previousClose")
-            previous_close = meta.get("regularMarketPreviousClose") or meta.get("chartPreviousClose") or meta.get("previousClose")
-            if close is None or previous_close in (None, 0):
-                raise ValueError("价格字段不完整")
-            close_value = float(close)
-            previous_value = float(previous_close)
+            quote = yahoo_chart_quote(result)
             quotes[symbol] = {
                 "name": meta.get("longName") or meta.get("shortName") or symbol,
-                "close": close_value,
-                "previous_close": previous_value,
-                "change_pct": round((close_value / previous_value - 1) * 100, 2),
+                **quote,
                 "provider": "yahoo-finance",
             }
         except Exception as exc:  # noqa: BLE001
