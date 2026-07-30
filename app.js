@@ -147,8 +147,9 @@ function renderMarketSnapshot(root, market, refresh) {
   const refreshLabel = isAshare ? "刷新盘面" : "刷新美股盘面";
   const indexes = refresh?.indexes || {};
   const indexItems = Object.entries(indexes);
+  const fallbackNote = (refresh?.fallbacks || []).length ? `<small class="source-fallback">${escapeHtml((refresh.fallbacks || []).slice(0, 2).join("；"))}${(refresh.fallbacks || []).length > 2 ? "；另有降级项" : ""}</small>` : "";
   $(root).innerHTML = indexItems.length
-    ? `<div class="index-strip-head"><div><p class="kicker">${marketName} SNAPSHOT</p><h2>${title}</h2></div><div class="snapshot-actions"><span>来源：${escapeHtml(refresh.provider || "—")} · ${escapeHtml(refresh.fetched_at || "—")}</span><button class="snapshot-refresh" data-refresh-market="${market}">${refreshLabel} <b>↻</b></button></div></div><div class="index-grid">${indexItems.map(([name, item]) => {
+    ? `<div class="index-strip-head"><div><p class="kicker">${marketName} SNAPSHOT</p><h2>${title}</h2></div><div class="snapshot-actions"><span>来源：${escapeHtml(refresh.provider || "—")} · ${escapeHtml(refresh.fetched_at || "—")}</span>${fallbackNote}<button class="snapshot-refresh" data-refresh-market="${market}">${refreshLabel} <b>↻</b></button></div></div><div class="index-grid">${indexItems.map(([name, item]) => {
         const change = Number(item.change_pct);
         const direction = change > 0 ? "up" : change < 0 ? "down" : "flat";
         return `<article class="index-card"><span>${escapeHtml(name)}</span><b>${number(item.close)}</b><em class="${direction}">${signedPercent(change)}</em></article>`;
@@ -211,7 +212,8 @@ function renderMarketEditor() {
   $("#position-count").textContent = `${positions.length} 项`;
   const currencyLabel = state.market === "us" ? "美元" : "元";
   document.querySelectorAll("[data-money-heading]").forEach((heading) => { heading.textContent = `${heading.dataset.moneyHeading === "market_value" ? "市值" : heading.dataset.moneyHeading === "close" ? "最新价" : "成本"}（${currencyLabel}）`; });
-  $("#market-updated").textContent = refresh ? `${marketLabel[state.market]} · 行情：${refresh.provider} · ${refresh.fetched_at} · ${Object.keys(refresh.indexes || {}).length} 个指数` : `${marketLabel[state.market]} · 仅保存到本机文件工作区`;
+  const fallbackNote = refresh?.fallbacks?.length ? ` · 已降级 ${refresh.fallbacks.length} 项（${refresh.fallbacks[0]}）` : "";
+  $("#market-updated").textContent = refresh ? `${marketLabel[state.market]} · 行情：${refresh.provider} · ${refresh.fetched_at} · ${Object.keys(refresh.indexes || {}).length} 个指数${fallbackNote}` : `${marketLabel[state.market]} · 仅保存到本机文件工作区`;
   $("#watch-heading").textContent = `${marketLabel[state.market]}观察池与条件`;
   $("#watch-help").textContent = `${marketLabel[state.market]}观察池只记录未持有但持续研究的标的；变更会自动保存并进入该市场的晨报和复盘。`;
   $("#position-editor").innerHTML = positions.length ? positions.map(positionRow).join("") : `<tr><td colspan="7">尚无持仓。点击“新增持仓”开始维护。</td></tr>`;

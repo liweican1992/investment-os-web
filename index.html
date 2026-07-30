@@ -71,7 +71,7 @@
           <div class="page-heading"><div><p class="kicker">LOCAL WORKSPACE</p><h1>数据在<em>你的文件夹里。</em></h1></div><p class="lead">程序目录与个人投资数据分离；复制工作区即可迁移或备份。</p></div>
           <div class="workspace-card"><p class="kicker">ACTIVE WORKSPACE</p><code id="workspace-path">—</code><div class="workspace-tree"><span>workspace.yaml</span><span>portfolios/<i>a-share.yaml · us.yaml · watchlists/</i></span><span>market-data/<i>按日期保存行情快照</i></span><span>analyses/<i>输入、执行记录、Markdown 结果</i></span><span>journal/ · reports/ · backtests/ · exports/ · backups/ · logs/</span></div></div>
           <section id="openbb-service" class="openbb-service" aria-live="polite"></section>
-          <div class="source-grid"><article><p class="kicker">A 股第一期</p><h3>公开源适配器</h3><p>新浪实时行情兜底；东方财富用于日线、财务摘要与公告。每次研究数据包会记录抓取时间和来源。</p></article><article><p class="kicker">美股第一期</p><h3>Yahoo Finance</h3><p>当前以 Yahoo Finance 行情适配器为主。服务启动时会探测本机 OpenBB；未配置为冻结事实源前，不会把它写入报告来源。</p></article><article><p class="kicker">NEXT</p><h3>回测底座</h3><p>分析快照、决策日志和历史行情会分层保存，后续可先做观点验证，再做规则化策略回测。</p></article></div>
+          <div class="source-grid"><article><p class="kicker">A 股第一期</p><h3>公开源适配器</h3><p>新浪实时行情兜底；东方财富用于日线、财务摘要与公告。每次研究数据包会记录抓取时间和来源。</p></article><article><p class="kicker">美股第一期</p><h3>OpenBB 优先</h3><p>本机 OpenBB 运行时优先经其 yfinance provider 获取日线；不可用或请求失败时才降级到直连 Yahoo Finance。每次快照记录实际 provider 与降级原因。</p></article><article><p class="kicker">NEXT</p><h3>回测底座</h3><p>分析快照、决策日志和历史行情会分层保存，后续可先做观点验证，再做规则化策略回测。</p></article></div>
         </section>
       </main>
     </div>

@@ -562,7 +562,7 @@ def execution_profile(analysis_type: str = "", network_supplement: bool = False)
         "model": "CLI 默认模型（与桌面会话可不同）",
         "sandbox": "CLI 默认沙箱（网页任务不继承桌面会话工具）",
         "openbb_found": bool(openbb_cli or openbb_python),
-        "openbb_adapter": "已检测到本地运行时，尚未作为本次冻结数据的事实源" if (openbb_cli or openbb_python) else "未检测到；当前使用公开数据适配器",
+        "openbb_adapter": "美股行情在本机 API 运行时优先使用 openbb/yfinance；单项失败才降级直连 Yahoo Finance" if (openbb_cli or openbb_python) else "未检测到；当前使用公开数据适配器",
         "source_policy": "只引用冻结数据包中标为 ready/partial 的来源；partial 必须标注单源局限。",
     }
     EXECUTION_PROFILE_CACHE = profile
@@ -627,7 +627,7 @@ def prepare_research_data(paths: dict[str, Path], market: str, target: str, rese
         bundle["sources"]["market_context"] = {"status": "ready" if bundle["market_context"] else "missing", "provider": (bundle["market_context"] or {}).get("provider")}
     if symbol and "quote" in mode["required_data"]:
         try:
-            snapshot = fetch_a_share_market([symbol]) if market == "a-share" else fetch_us_market([symbol])
+            snapshot = fetch_a_share_market([symbol]) if market == "a-share" else fetch_us_market([symbol], paths)
             bundle["quote"] = snapshot.get("quotes", {}).get(symbol)
             bundle["sources"]["quote"] = {"status": "ready" if bundle["quote"] else "missing", "provider": bundle["quote"].get("provider") if bundle["quote"] else None, "fetched_at": snapshot.get("fetched_at")}
         except Exception as exc:  # noqa: BLE001
@@ -1163,35 +1163,101 @@ def yahoo_chart_quote(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_us_market_indexes() -> dict[str, Any]:
-    """Fetch broad US indexes from Yahoo's public chart endpoint; no API key required."""
-    index_specs = {"标普 500": "%5EGSPC", "纳斯达克综合": "%5EIXIC", "道琼斯工业": "%5EDJI", "罗素 2000": "%5ERUT"}
+def yahoo_us_chart_quote(symbol: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fetch an internally-consistent Yahoo daily close pair as the fallback."""
+    request = Request(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d",
+        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
+    result = payload.get("chart", {}).get("result", [])[0] or {}
+    return yahoo_chart_quote(result), result.get("meta", {})
+
+
+def openbb_us_historical_quote(paths: dict[str, Path], endpoint: str, symbol: str) -> dict[str, Any]:
+    """Use the running local OpenBB API and retain its downstream provider name."""
+    config = openbb_service_config(paths)
+    response = probe_openbb_api(config)
+    if not response.get("running"):
+        raise ValueError("本机 OpenBB API 未运行")
+    query = urlencode({"provider": "yfinance", "symbol": symbol, "interval": "1d"})
+    request = Request(
+        f"{config['url']}{endpoint}?{query}",
+        headers={"Accept": "application/json", "User-Agent": "Investment OS; local research"},
+    )
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("OpenBB 未返回日线结果")
+    closes: list[float] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            close = float(row.get("close"))
+        except (TypeError, ValueError):
+            continue
+        if close > 0:
+            closes.append(close)
+    if len(closes) < 2:
+        raise ValueError("OpenBB 日线不足两根，无法核验涨跌幅")
+    close, previous_close = closes[-1], closes[-2]
+    downstream = str(payload.get("provider") or "yfinance")
+    return {
+        "close": close,
+        "previous_close": previous_close,
+        "change_pct": round((close / previous_close - 1) * 100, 2),
+        "change_basis": "openbb-adjacent-daily-bars",
+        "provider": f"openbb/{downstream}",
+    }
+
+
+def preferred_us_quote(paths: dict[str, Path] | None, endpoint: str, symbol: str) -> dict[str, Any]:
+    """Prefer OpenBB only when its local API is running; otherwise use direct Yahoo."""
+    if paths:
+        try:
+            return openbb_us_historical_quote(paths, endpoint, symbol)
+        except Exception as exc:  # noqa: BLE001
+            quote, meta = yahoo_us_chart_quote(symbol)
+            return {
+                **quote,
+                "provider": "yahoo-finance",
+                "fallback_reason": f"OpenBB 降级：{exc}",
+                "name": meta.get("longName") or meta.get("shortName") or symbol,
+            }
+    quote, meta = yahoo_us_chart_quote(symbol)
+    return {**quote, "provider": "yahoo-finance", "name": meta.get("longName") or meta.get("shortName") or symbol}
+
+
+def fetch_us_market_indexes(paths: dict[str, Path] | None = None) -> dict[str, Any]:
+    """Fetch broad US indexes through OpenBB first, then direct Yahoo as an explicit fallback."""
+    index_specs = {"标普 500": "^GSPC", "纳斯达克综合": "^IXIC", "道琼斯工业": "^DJI", "罗素 2000": "^RUT"}
     indexes: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
+    fallbacks: list[str] = []
     for label, symbol in index_specs.items():
         try:
-            request = Request(
-                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d",
-                headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
-            )
-            payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
-            result = payload.get("chart", {}).get("result", [])[0] or {}
-            quote = yahoo_chart_quote(result)
+            quote = preferred_us_quote(paths, "/api/v1/index/price/historical", symbol)
+            fallback_reason = quote.pop("fallback_reason", "")
+            if fallback_reason:
+                fallbacks.append(f"{label}：{fallback_reason}")
             indexes[label] = {
                 **quote,
                 "change": round(quote["close"] - quote["previous_close"], 4),
-                "provider": "yahoo-finance",
             }
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{label}: 指数行情请求失败：{exc}")
-    return {"fetched_at": now(), "provider": "yahoo-finance", "quotes": {}, "indexes": indexes, "errors": errors}
+    providers = {str(item.get("provider")) for item in indexes.values() if item.get("provider")}
+    provider = next(iter(providers)) if len(providers) == 1 else "mixed" if providers else "unavailable"
+    return {"fetched_at": now(), "provider": provider, "quotes": {}, "indexes": indexes, "errors": errors, "fallbacks": fallbacks}
 
 
-def fetch_us_market(symbols: list[str]) -> dict[str, Any]:
-    """Fetch US index context plus individual holding/watchlist quotes."""
-    snapshot = fetch_us_market_indexes()
+def fetch_us_market(symbols: list[str], paths: dict[str, Path] | None = None) -> dict[str, Any]:
+    """Fetch US index context plus holdings/watchlist quotes through the preferred adapter."""
+    snapshot = fetch_us_market_indexes(paths)
     quotes: dict[str, dict[str, Any]] = {}
     errors: list[str] = snapshot["errors"]
+    fallbacks: list[str] = list(snapshot.get("fallbacks") or [])
     seen: set[str] = set()
     for raw_symbol in symbols:
         symbol = str(raw_symbol).strip().upper()
@@ -1202,22 +1268,17 @@ def fetch_us_market(symbols: list[str]) -> dict[str, Any]:
             errors.append(f"{symbol}: 代码格式不支持")
             continue
         try:
-            request = Request(
-                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d",
-                headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
-            )
-            payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
-            result = payload.get("chart", {}).get("result", [])[0] or {}
-            meta = result.get("meta", {})
-            quote = yahoo_chart_quote(result)
-            quotes[symbol] = {
-                "name": meta.get("longName") or meta.get("shortName") or symbol,
-                **quote,
-                "provider": "yahoo-finance",
-            }
+            quote = preferred_us_quote(paths, "/api/v1/equity/price/historical", symbol)
+            fallback_reason = quote.pop("fallback_reason", "")
+            if fallback_reason:
+                fallbacks.append(f"{symbol}：{fallback_reason}")
+            quotes[symbol] = {"name": quote.pop("name", symbol), **quote}
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{symbol}: 个股行情请求失败：{exc}")
     snapshot["quotes"] = quotes
+    snapshot["fallbacks"] = fallbacks
+    providers = {str(item.get("provider")) for item in [*snapshot.get("indexes", {}).values(), *quotes.values()] if item.get("provider")}
+    snapshot["provider"] = next(iter(providers)) if len(providers) == 1 else "mixed" if providers else snapshot["provider"]
     return snapshot
 
 
@@ -1228,7 +1289,7 @@ def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], d
     watchlist_path = market_document(paths, "us", "watchlist")
     watchlist = read_json(watchlist_path, {"market": "us", "items": []})
     symbols = [item.get("symbol", "") for item in portfolio.get("positions", []) + watchlist.get("items", [])]
-    snapshot = fetch_us_market(symbols)
+    snapshot = fetch_us_market(symbols, paths)
     for position in portfolio.get("positions", []):
         quote = snapshot["quotes"].get(str(position.get("symbol", "")).upper())
         if not quote:
