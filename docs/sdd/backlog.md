@@ -1,0 +1,23 @@
+# SDD Backlog
+
+**状态说明：** `confirmed` 已入规格；`planned` 已有实施计划；`in-progress` 正在开发；`verified` 已验收；`deferred` 暂缓。
+
+| ID | 需求 | 优先级 | 目标版本 | 状态 | 依赖 |
+| --- | --- | --- | --- | --- | --- |
+| RM-01 | 统一持仓与观察池的标的档案与索引 | P0 | v0.7 | planned | canonical symbol 规范 |
+| RM-02 | 分析报告的结构化洞见与可追溯来源 | P0 | v0.7 | planned | RM-01、任务归档 |
+| RM-04 | 可见、可选择的 Skill 上下文装配器 | P0 | v0.7 | planned | RM-01、RM-02 |
+| RM-03 | 决策卡、失效/验证/替代状态 | P1 | v0.8 | confirmed | RM-02、RM-04 |
+| RM-05 | 今日工作台重构 | P1 | v0.8 | confirmed | RM-03（可先做只读版） |
+| RM-06 | 跨档案搜索与最小化研究包导出 | P1 | v0.8 | confirmed | RM-01、RM-02 |
+| BT-01 | 条件提醒与规则回测 | P2 | v0.9+ | deferred | RM-03、长期价格快照 |
+
+## 完成定义
+
+一条需求只能在以下条件全部满足后标为 `verified`：
+
+1. PRD 验收条件有对应实现与测试/走查记录。
+2. 数据边界、失败处理和删除/恢复行为已在架构规格或 ADR 中明确。
+3. `README.md`、`CHANGELOG.md` 和版本号按发布范围更新。
+4. Git 提交信息包含需求 ID；发布提交附有对应 tag。
+

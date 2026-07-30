@@ -31,6 +31,12 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 - 每次分析在 `analyses/YYYY-MM-DD/<run-id>/` 下保存 `context.json`、`record.json`、`result.md`，后续任务不得覆盖其输入快照。
 - 这些 `.yaml` 文件采用 JSON 语法，兼容 YAML 1.2，因此不要求安装额外 Python 依赖。
 
+## 规格驱动开发（SDD）
+
+- 项目的需求、架构、优先级和实施计划分别维护在 `docs/sdd/PRD.md`、`docs/sdd/architecture.md`、`docs/sdd/backlog.md` 与 `docs/plans/`；完整流程见 `docs/sdd/README.md`。
+- 新功能或行为变更先找到或新增 Backlog 编号，明确验收标准和数据边界，再修改实现；完成后回写验证证据、版本记录和 Changelog。
+- 研究记忆、报告洞见和决策卡均是可追溯的辅助层，不能覆盖 `portfolios/` 与 `journal/` 中的用户事实，也不能修改已经完成的分析档案。
+
 ## 分析运行
 
 网页任务先展示预检确认，再运行本机已登录的 `codex exec`。晨报固定先遵循 `$portfolio-intelligence-hub`：只冻结组合、成本、观察池和研究条件；由 Skill 自主联网获取行情、隔夜市场、逐项持仓新闻/公告、财报日历和观察池事件，显著异动按 `$news-pulse` 归因。外部来源、时间与核验状态必须写入该次任务的 `research-sources.md`，联网市场事实不可覆盖冻结的仓位、成本或观察池条件。A 股“收盘复盘”固定路由到已安装的 `$a-share-portfolio-close-review`：以本次 `context.json` 的持仓、观察池与行情为唯一事实，不读取旧报告覆盖快照，不自动写入外部决策台账。其他任务优先调用 `$portfolio-intelligence-hub` 和相关研究 Skills。没有 `codex` 命令时，任务会保留为待处理，不伪造结果。

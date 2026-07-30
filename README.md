@@ -39,6 +39,10 @@ InvestmentOS/
 
 发布前更新 `VERSION` 与 `CHANGELOG.md`，提交后创建对应 Git tag，例如 `v0.1.0`。复盘子 Skill 的运行副本位于 `~/.codex/skills/a-share-portfolio-close-review/`；发布时从仓库中的版本生成安装包并安装该副本。
 
+## SDD 项目管理
+
+项目以 [docs/sdd/README.md](docs/sdd/README.md) 管理需求、架构、Backlog 与实施计划。产品需求见 [docs/sdd/PRD.md](docs/sdd/PRD.md)，下一阶段“研究记忆中枢”实施计划见 [docs/plans/2026-07-30-research-memory-hub.md](docs/plans/2026-07-30-research-memory-hub.md)。后续功能应先更新对应规格和验收标准，再进入实现；用户个人工作区始终不纳入版本库。
+
 ## 当前范围
 
 - 已实现：网页编辑、文件优先工作区、可审计交易流水、A 股/美股观察池、模式化分析预检、冻结研究数据包、单任务队列、Codex CLI 调用日志与渲染后的分析档案。A 股交易按 100 股起、100 股递增；成交价可由最近保存的快照带入后再手动修改。若误记方向或数量，只能删除同一标的最新一笔流水并恢复交易前持仓；删除内容会留存在本机审计文件。
