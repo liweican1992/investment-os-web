@@ -356,6 +356,21 @@ def get_market_data(paths: dict[str, Path], market: str) -> dict[str, Any]:
     }
 
 
+def morning_portfolio_context(data: dict[str, Any]) -> dict[str, Any]:
+    """Freeze morning portfolio facts while leaving market research to the Skill."""
+    quote_fields = {"close", "previous_close", "change_pct", "market_value", "quote_asof", "quote_provider", "change_basis"}
+
+    def without_quotes(item: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in item.items() if key not in quote_fields}
+
+    return {
+        "market": data.get("market"),
+        "positions": [without_quotes(item) for item in data.get("positions", []) if isinstance(item, dict)],
+        "watchlist": [without_quotes(item) for item in data.get("watchlist", []) if isinstance(item, dict)],
+        "analysis_data_boundary": "morning-portfolio-only; live market prices, indexes and news must be retrieved by the Skill and archived with sources.",
+    }
+
+
 def transactions_file(paths: dict[str, Path]) -> Path:
     return paths["journal"] / "transactions.jsonl"
 
@@ -510,7 +525,7 @@ def execution_profile(analysis_type: str = "", network_supplement: bool = False)
         if analysis_type == "morning":
             profile.update({
                 "sandbox": "联网晨报：workspace-write + 自动批准 + 已启用命令联网与实时网页检索",
-                "source_policy": "持仓、观察池和网页行情仅使用冻结快照；晨报联网核验新闻、公告、财报日历与宏观驱动，必须在归档来源清单中记录 URL、时间与核验状态。",
+                "source_policy": "只冻结真实持仓、成本、观察池与研究条件；市场行情、指数、新闻、公告与日历由晨报 Skill 联网获取，必须在归档来源清单中记录 URL、时间与核验状态。",
             })
         elif analysis_type == "research":
             profile.update({
@@ -666,7 +681,7 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         raise ValueError(f"{mode['label']}仅支持 A 股")
     data = get_market_data(paths, market)
     research_bundle = load_research_bundle(paths, research_bundle_id) if analysis_type == "research" and research_bundle_id else None
-    refresh_before_freeze = analysis_type == "morning" or (market == "a-share" and analysis_type == "close-review")
+    refresh_before_freeze = market == "a-share" and analysis_type == "close-review"
     warnings: list[str] = []
     errors: list[str] = []
     if analysis_type == "research" and not target:
@@ -676,7 +691,7 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
             errors.append("研究数据包与当前市场、目标或研究方式不一致，请重新准备。")
     if not data["positions"] and not data["watchlist"]:
         warnings.append("当前市场没有持仓或观察池；报告将只包含你填写的目标和备注。")
-    if not data.get("last_quote_refresh") and not refresh_before_freeze:
+    if analysis_type != "morning" and not data.get("last_quote_refresh") and not refresh_before_freeze:
         warnings.append("尚未保存市场行情快照；建议先在首页刷新盘面，再生成本次分析。")
     duplicate = next(
         (
@@ -729,6 +744,7 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "quote_refresh": data.get("last_quote_refresh"),
         "preview": preview,
         "refresh_before_freeze": refresh_before_freeze,
+        "live_market_research": analysis_type == "morning",
         "duplicate": duplicate,
         "warnings": warnings,
         "errors": errors,
@@ -1259,21 +1275,22 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 额外关注：{extra}
 
 网页模式硬性数据边界：
-1. `market_data.positions` 是本次真实持仓数量、成本、收盘价与市值的唯一事实；`market_data.watchlist` 是唯一观察池事实；`market_data.last_quote_refresh` 是唯一网页行情、指数、来源和时间事实。不得重新拉取或改写这些事实。
-2. 本次 CLI 已获准在 `workspace-write` 范围内访问公开网络。联网资料只允许作为“联网新闻与催化剂（非冻结事实）”，不得覆盖或反推冻结快照中的仓位、成本、价格、市值、收益或指数。
-3. 不读取旧报告、`ai-berkshire` 文件或外部决策台账来覆盖快照；不执行交易、不修改持仓、观察池或 `decision_journal`；不得上传本机文件、完整持仓、账户或其他敏感信息。
+1. `market_data.positions` 是本次真实持仓的代码、名称、数量与成本的唯一冻结事实；`market_data.watchlist` 是唯一观察池及其研究条件事实。不得修改、反推或用外部资料覆盖它们。
+2. 本次晨报不冻结网页行情缓存。CLI 必须自主联网获取最新的个股/ETF、指数、新闻、公告、财报与事件日历，并把每项使用的市场数据写入 `{sources_file}`：数值或摘要、来源 URL、行情/披露/访问时间、时区、主/次来源及核验状态。
+3. 联网获取的市场价格、指数、涨跌幅和新闻是本次报告的“联网研究事实”，与冻结组合事实并列呈现；不得用其改写持仓数量、成本或观察池条件。若无法核验实时价格或相邻交易日基准，明确标为数据缺口，不得用该涨跌幅触发新闻归因。
+4. 不读取旧报告、`ai-berkshire` 文件或外部决策台账来覆盖快照；不执行交易、不修改持仓、观察池或 `decision_journal`；不得上传本机文件、完整持仓、账户或其他敏感信息。
 
 联网研究契约（必须完成，不可用一句“未提供新闻”结束）：
 1. 先查最近 24–72 小时的隔夜市场与宏观催化剂，并给出其与本市场/组合的关联。优先使用一手公开来源；新闻报道只能作为补充并明确标注。
 2. 对每一项真实持仓，主动检索近期公司公告、IR/交易所/监管披露、新闻与下一次财报或重要事件日历；逐项说明“发生了什么、可能如何影响投资逻辑、今天要验证什么、禁止做什么”。没有新事件时，也必须写明已核验的来源、检索时间和“未发现可核验的新催化剂”，不可把未知写成无影响。
-3. 若冻结快照中任一真实持仓的 `change_pct` 绝对值达到 3% 或以上，必须按 `$news-pulse` 追溯可能的事件时间线、至少一个一手或可靠来源、仍未解释的部分与下一步核验；不要把价格波动本身当成原因。
+3. 若 Skill 联网核验后发现任一真实持仓的日涨跌绝对值达到 3% 或以上，必须按 `$news-pulse` 追溯可能的事件时间线、至少一个一手或可靠来源、仍未解释的部分与下一步核验；不要把价格波动本身当成原因。网页旧缓存不能作为异动判定依据。
 4. ETF/指数类持仓不可套用普通公司公告模板：检索基金发行方资料、跟踪指数、宏观/行业驱动及重要成分股事件（如对当日变化有实质关联），并说明传导链路。
 5. 对每一项观察池，只在出现可核验事件或接近其已写入条件时给出事件、影响、待验证和暂停条件；观察池不计入真实仓位，也不得因未联网到报价而声称已触发或未触发。
 6. 将所有用于结论、事件或日历的外部资料写入 `{sources_file}`。每行至少包含：用途或数据点、摘要、来源名称、URL、披露或访问时间、主/次来源、核验状态。若任何网站/接口失败，记录已尝试的 URL 或来源、失败原因与可采取的人工核验路径。
 
 完整报告必须按下列顺序输出，且每个判断都标为“事实 / 判断 / 待验证条件”：
 1. 一句话晨间结论（说明今日组合的首要风险或验证重点，不给无条件买卖指令）
-2. 冻结事实快照（数据时间、行情来源、已知局限）
+2. 冻结组合事实 + 联网市场快照（前者列仓位/成本，后者列 Skill 实际查询的价格、指数、来源、时间和已知局限）
 3. 隔夜市场、宏观与行业驱动（联网补充，明确来源）
 4. 真实持仓逐项影响清单（事件/来源/影响链路/今天验证/禁止动作）
 5. 观察池清单（只列相关事件或条件，明确其非持仓身份）
@@ -1957,10 +1974,10 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 research_bundle_id = str(body.get("research_bundle_id", ""))
                 refreshed = False
                 if body.get("refresh_quotes"):
-                    if market == "a-share" and analysis_type in {"morning", "close-review", "research"}:
+                    if market == "a-share" and analysis_type in {"close-review", "research"}:
                         refresh_a_share_quotes(self.paths)
                         refreshed = True
-                    if market == "us" and analysis_type in {"morning", "research"}:
+                    if market == "us" and analysis_type == "research":
                         refresh_us_market_indexes(self.paths)
                         refreshed = True
                 if body.get("prepare_research_data"):
@@ -1999,16 +2016,11 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
                 use_preflight_quotes = bool(body.get("use_preflight_quotes"))
-                if market == "a-share" and analysis_type in {"morning", "close-review"}:
+                if market == "a-share" and analysis_type == "close-review":
                     if use_preflight_quotes:
                         quote_refresh = get_market_data(self.paths, market).get("last_quote_refresh")
                     else:
                         quote_refresh, _ = refresh_a_share_quotes(self.paths)
-                if market == "us" and analysis_type == "morning":
-                    if use_preflight_quotes:
-                        quote_refresh = get_market_data(self.paths, market).get("last_quote_refresh")
-                    else:
-                        quote_refresh, _ = refresh_us_market_indexes(self.paths)
                 run_id = uuid.uuid4().hex[:12]
                 run_dir = self.paths["analyses"] / today() / run_id
                 run_dir.mkdir(parents=True, exist_ok=False)
@@ -2028,7 +2040,14 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "status": "queued",
                     "status_detail": f"输入快照已冻结，正在队列中等待本机 Codex 执行（当前前方约 {queue_position()} 项）。",
                 }
-                context = {"schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record, "market_data": get_market_data(self.paths, market), "research_data": preflight["research_data"]}
+                current_market_data = get_market_data(self.paths, market)
+                context = {
+                    "schema": "investment-os/analysis-context-v1",
+                    "frozen_at": now(),
+                    "request": record,
+                    "market_data": morning_portfolio_context(current_market_data) if analysis_type == "morning" else current_market_data,
+                    "research_data": preflight["research_data"],
+                }
                 with WRITE_LOCK:
                     write_json(run_dir / "record.json", record)
                     write_json(run_dir / "context.json", context)
