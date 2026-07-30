@@ -70,6 +70,20 @@ research-memory/decisions/<id>.json # 用户创建的追加式决策卡
 
 `insights.json` 是原报告的索引，不替代原报告。建议字段：`schema`、`analysis_id`、`instrument_keys`、`created_at`、`parse_status`、`conclusion`、`thesis_points[]`、`risks[]`、`conditions[]`、`verification_items[]`、`source_refs[]`。未知值必须是缺失/待解析，不能由服务端补造。
 
+### 引用完整性（DL-01）
+
+所有新增对象都必须携带自己的 `id`、`schema`、`created_at` 与上游 `refs[]`。引用仅存 ID 和必要的显示摘要，不能复制并当作新的事实来源：
+
+| 对象 | 必需上游引用 |
+| --- | --- |
+| 交易流水 | `instrument_key`、交易前后持仓状态 |
+| 分析任务 | 冻结组合/观察池、交易上下文、所选历史对象 |
+| 洞见 | `analysis_id`、`source_refs`、`instrument_keys` |
+| 决策卡 | `instrument_key`、`analysis_id` / 洞见 ID、用户确认时间 |
+| 验证/回测 | 决策卡/规则 ID、数据快照/行情版本、计算版本 |
+
+服务端在写入时校验引用对象是否存在且属于同一工作区（未来云端还须属于同一 `tenant_id`）。删除/撤销后不篡改已完成档案：保留失效引用的 ID 与删除状态，读取端显示数据不可用原因。
+
 ## 5. 上下文装配协议
 
 1. 用户选定市场、标的、任务类型与研究方式。
