@@ -8,7 +8,8 @@
 | DL-01 | 全功能数据联动、稳定 ID 与可追溯引用链 | P0 | v0.7 | confirmed | 工作区对象契约 |
 | MD-01 | 可追溯行情源适配器：OpenBB 优先、Yahoo 降级 | P1 | v0.6.9 | in-progress | OpenBB 本机 API、行情快照契约 |
 | CR-01 | A 股行动型收盘复盘与冻结交易纪律校验 | P0 | v0.6.8 | in-progress | 冻结快照、交易流水 |
-| RM-01 | 统一持仓与观察池的标的档案与索引 | P0 | v0.7 | planned | canonical symbol 规范 |
+| RM-01 | 统一持仓与观察池的标的档案与索引 | P0 | v0.7 | in-progress | canonical symbol 规范 |
+| IP-01 | 股票标的档案、结构化研究缓存与五维雷达（RM-01 首个切片） | P0 | v0.6.10 | in-progress | RM-01、分析归档 |
 | RM-02 | 分析报告的结构化洞见与可追溯来源 | P0 | v0.7 | planned | RM-01、任务归档 |
 | RM-04 | 可见、可选择的 Skill 上下文装配器 | P0 | v0.7 | planned | RM-01、RM-02 |
 | RM-03 | 决策卡、失效/验证/替代状态 | P1 | v0.8 | confirmed | RM-02、RM-04 |

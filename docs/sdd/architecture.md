@@ -68,6 +68,19 @@ analyses/<date>/<run-id>/
 research-memory/decisions/<id>.json # 用户创建的追加式决策卡
 ```
 
+### IP-01 首版档案缓存
+
+首版不引入会与原始档案失同步的页面数据库。读取端用 `InstrumentKey` 扫描当前 Portfolio、Watchlist、Journal 和 Analysis archive；单股研究在其不可变任务目录中可选写入 `stock-profile.json`，作为该次研究的结构化缓存。读取端选择同一标的最新、校验通过的缓存，并始终保留 `analysis_id` 回链。
+
+```text
+analyses/<date>/<run-id>/
+  ├── record.json                 # profile_requested / InstrumentKey
+  ├── result.md                   # 完整、不可变研究正文
+  └── stock-profile.json          # 可选；只由本次 Skill 写入，服务端校验
+```
+
+`stock-profile.json` 的 schema 是 `investment-os/stock-profile-v1`。必须有 `instrument_key`、`analysis_id`、`as_of`、`summary`、`dimensions[]`；五个固定维度均需带 `score`（0–100）、`evidence[]`、`source_refs[]` 和 `data_status`。任何缺失、超界或标的/任务不匹配都会标为不可用，绝不能由服务端或前端补分。缓存有效期为展示提示，不触发自动研究。
+
 `insights.json` 是原报告的索引，不替代原报告。建议字段：`schema`、`analysis_id`、`instrument_keys`、`created_at`、`parse_status`、`conclusion`、`thesis_points[]`、`risks[]`、`conditions[]`、`verification_items[]`、`source_refs[]`。未知值必须是缺失/待解析，不能由服务端补造。
 
 ### 引用完整性（DL-01）

@@ -1,6 +1,6 @@
 # Investment OS Web
 
-当前版本：`0.6.7`
+当前版本：`0.6.10`
 
 本机优先的投资工作台。网页维护 A 股和美股的持仓/观察池；每一次手动分析都会冻结输入快照，再使用本机已登录的 Codex 调用现有投资研究 Skills。
 
@@ -22,6 +22,7 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 InvestmentOS/
 ├── portfolios/                 # A 股 / 美股真实持仓与观察池
 ├── analyses/                   # 每次运行的输入快照、状态、Markdown 结果
+├── research-memory/             # 标的/决策等可追溯研究索引（按版本逐步启用）
 ├── market-data/                # 后续行情与公告原始快照
 ├── journal/                    # 活跃流水与删除审计：transactions.jsonl / deleted-transactions.jsonl
 ├── reports/ backtests/
@@ -51,7 +52,8 @@ InvestmentOS/
 - 美股个股与指数的日涨跌幅统一由同一 Yahoo 日线响应中的相邻两个有效收盘价计算，不再将 `regularMarketPrice` 与可能跨交易日的 `regularMarketPreviousClose` 混用；行情源缺少相邻日线时会明确降级标注。
 - 美股行情在本机 OpenBB API 运行时优先通过其 `yfinance` provider 获取；OpenBB 或单项请求失败才降级直连 Yahoo Finance。快照会保留实际 provider、相邻日线涨跌基准和降级原因；A 股仍使用已验证的公开行情适配器。
 - “数据与工作区”页展示本机 OpenBB SDK/API 的就绪状态，并可启动或停止由本工作台创建的 `127.0.0.1:6900` API。为兼容当前本机 CFTC 插件的证书错误，网页启动时会禁用 API 生命周期钩子；日志保存在 `logs/openbb-api.log`。
-- 下一步：未保存状态与删除撤销、观察池条件命中/数据质量提示；随后进入结构化决策记录与规则回测。
+- 标的档案第一版：从持仓和观察池打开同一标的的纵向档案，查看行情、当前持有/观察条件、流水与关联研究。打开档案不会调用联网或 Codex；股票雷达仅由用户确认后创建的完整研究任务写入的、可校验的 `stock-profile.json` 渲染。ETF 当前不展示股票雷达；结构化缓存失败不会隐藏原始报告。
+- 下一步：结构化决策记录、可选择的历史上下文与规则回测。
 
 研究工具不执行交易，分析内容不构成投资建议。
 

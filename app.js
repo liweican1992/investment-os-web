@@ -4,7 +4,7 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8766/");
 }
 
-const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1 };
+const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
 const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
@@ -71,6 +71,7 @@ function showView(view) {
   if (view === "portfolio") loadMarket();
   if (view === "history") renderHistory();
   if (view === "studio") renderLiveAnalyses();
+  if (view === "instrument" && state.instrument) renderInstrumentProfile();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -174,7 +175,7 @@ function positionRow(item, index) {
   const columns = [["symbol", "代码"], ["name", "名称"], ["quantity", "数量"], ["cost", "成本"], ["close", "最新价"], ["market_value", "市值"]];
   const moneyFields = new Set(["cost", "close", "market_value"]);
   const currency = state.market === "us" ? "$" : "¥";
-  return `<tr data-index="${index}">${columns.map(([key, label]) => moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>` : `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr>`;
+  return `<tr data-index="${index}">${columns.map(([key, label]) => moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>` : `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr>`;
 }
 
 function watchCard(item, index) {
@@ -186,7 +187,7 @@ function watchCard(item, index) {
   const quoteSummary = hasQuote
     ? `<div class="watch-quote"><span>最新价</span><b>${currency}${number(quote)}</b>${Number.isFinite(change) ? `<em class="${change >= 0 ? "up" : "down"}">${signedPercent(change)}</em>` : ""}<small>${escapeHtml(item.quote_provider || "—")} · ${escapeHtml(item.quote_asof || "时间未记录")}</small></div>`
     : `<div class="watch-quote missing"><span>尚未获取报价</span><small>点击“刷新${marketLabel[state.market]}盘面”后同步观察池</small></div>`;
-  return `<article class="watch-card" data-watch-index="${index}"><header class="watch-card-header"><input class="watch-name-input" aria-label="股票名称" data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><label class="watch-symbol-chip"><span>${marketTag}</span><input aria-label="证券代码" data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></label><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button></header>${quoteSummary}<label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
+  return `<article class="watch-card" data-watch-index="${index}"><header class="watch-card-header"><input class="watch-name-input" aria-label="股票名称" data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><label class="watch-symbol-chip"><span>${marketTag}</span><input aria-label="证券代码" data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></label><div class="watch-card-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-watch="${index}" title="删除观察标的">×</button></div></header>${quoteSummary}<label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
 }
 
 function transactionRow(item) {
@@ -230,6 +231,10 @@ function renderMarketEditor() {
     const removed = state.marketData.watchlist.splice(Number(button.dataset.removeWatch), 1)[0];
     renderMarketEditor();
     void saveMarket({ successMessage: `${removed?.name || removed?.symbol || "标的"} 已从观察池删除` });
+  }));
+  document.querySelectorAll("[data-open-instrument]").forEach((button) => button.addEventListener("click", () => {
+    const symbol = String(button.dataset.openInstrument || "").trim();
+    if (symbol) void openInstrument(state.market, symbol);
   }));
   document.querySelectorAll("#position-editor [data-field], #watch-editor [data-watch-field]").forEach((field) => field.addEventListener("change", () => { void saveMarket({ silent: true, refresh: false }); }));
 }
@@ -708,6 +713,110 @@ async function deleteAnalysis(id) {
     toast("分析记录及其归档文件已删除");
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "删除本条记录"; }
+    toast(error.message);
+  }
+}
+
+const quoteNumber = (value, digits = 2) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: digits }).format(numeric) : "—";
+};
+
+function profileRadarSvg(dimensions) {
+  const center = 142;
+  const radius = 94;
+  const count = dimensions.length;
+  const point = (index, scale = 1) => {
+    const angle = -Math.PI / 2 + (Math.PI * 2 * index / count);
+    return [center + Math.cos(angle) * radius * scale, center + Math.sin(angle) * radius * scale];
+  };
+  const polygon = (scale) => dimensions.map((_, index) => point(index, scale).map((value) => value.toFixed(1)).join(",")).join(" ");
+  const scores = dimensions.map((item, index) => point(index, Math.max(0, Math.min(100, Number(item.score))) / 100).map((value) => value.toFixed(1)).join(",")).join(" ");
+  const labels = dimensions.map((item, index) => {
+    const [x, y] = point(index, 1.23);
+    return `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" text-anchor="middle" dominant-baseline="middle">${escapeHtml(item.label)}</text>`;
+  }).join("");
+  return `<svg class="profile-radar" viewBox="0 0 284 284" role="img" aria-label="股票研究五维雷达图"><polygon class="radar-grid outer" points="${polygon(1)}"/><polygon class="radar-grid" points="${polygon(.66)}"/><polygon class="radar-grid" points="${polygon(.33)}"/>${dimensions.map((_, index) => { const [x, y] = point(index); return `<line x1="${center}" y1="${center}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}"/>`; }).join("")}<polygon class="radar-value" points="${scores}"/>${labels}</svg>`;
+}
+
+function instrumentStatusLabel(status) {
+  return ({ held: "真实持有", watching: "观察中", historical: "历史记录" })[status] || status;
+}
+
+function renderInstrumentProfile() {
+  const root = $("#instrument-profile");
+  const data = state.instrument;
+  if (!data) { root.innerHTML = `<p class="empty-state">请选择持仓或观察池中的标的。</p>`; return; }
+  const instrument = data.instrument || {};
+  const currency = instrument.market === "us" ? "$" : "¥";
+  const quote = data.quote || {};
+  const change = Number(quote.change_pct);
+  const hasPrice = Number.isFinite(Number(quote.close));
+  const profile = data.profile;
+  const stale = profile?.as_of && !Number.isNaN(Date.parse(profile.as_of)) && (Date.now() - Date.parse(profile.as_of)) > Number(data.profile_freshness_days || 30) * 86400000;
+  const reportAction = profile ? `<a class="outline-button" href="/reports/${encodeURIComponent(profile.analysis_id)}" target="_blank" rel="noopener">打开完整研究 ↗</a>` : "";
+  const researchAction = instrument.radar_supported
+    ? `<button class="primary-button" id="start-instrument-research">${profile ? stale ? "更新研究（缓存已过期）" : "更新完整研究" : "生成完整研究"} →</button>`
+    : `<span class="profile-action-note">ETF 暂不生成股票雷达；可在“手动分析”中做普通研究。</span>`;
+  const identity = `<div class="instrument-identity"><button class="quiet-button" id="back-to-portfolio">← 返回组合</button><p class="kicker">INSTRUMENT DOSSIER · ${escapeHtml(instrument.key || "—")}</p><div class="instrument-title-row"><div><h1>${escapeHtml(instrument.name || instrument.symbol || "标的档案")}</h1><p><code>${escapeHtml(instrument.symbol || "—")}</code><span class="instrument-status ${escapeHtml(instrument.status || "")}">${escapeHtml(instrumentStatusLabel(instrument.status))}</span></p></div><div class="instrument-actions"><button class="outline-button" id="refresh-instrument-quote">刷新行情 ↻</button>${reportAction}${researchAction}</div></div></div>`;
+  const priceCard = `<section class="instrument-quote-card"><div><p class="kicker">LATEST SAVED QUOTE</p><b>${hasPrice ? `${currency}${quoteNumber(quote.close, 3)}` : "暂无行情"}</b><em class="${change > 0 ? "up" : change < 0 ? "down" : "flat"}">${Number.isFinite(change) ? signedPercent(change) : "—"}</em></div><p>来源：${escapeHtml(quote.provider || "未记录")}<br />时间：${escapeHtml(quote.as_of || "未刷新")}</p></section>`;
+  const holding = data.position
+    ? `<section class="dossier-fact"><p class="kicker">POSITION FACT</p><h2>真实持仓</h2><dl><div><dt>数量</dt><dd>${quoteNumber(data.position.quantity, 4)}</dd></div><div><dt>成本</dt><dd>${currency}${quoteNumber(data.position.cost, 3)}</dd></div><div><dt>市值</dt><dd>${currency}${quoteNumber(data.position.market_value, 2)}</dd></div></dl></section>`
+    : `<section class="dossier-fact watch"><p class="kicker">WATCH CONDITIONS</p><h2>观察条件</h2><dl><div><dt>研究假设</dt><dd>${escapeHtml(data.watch?.thesis || "未填写")}</dd></div><div><dt>首笔条件</dt><dd>${escapeHtml(data.watch?.entry_condition || "未填写")}</dd></div><div><dt>暂停/重审</dt><dd>${escapeHtml(data.watch?.pause_condition || "未填写")}</dd></div></dl></section>`;
+  const radar = profile && instrument.radar_supported
+    ? `<section class="radar-section"><div class="section-heading compact"><div><p class="kicker">RESEARCH RADAR</p><h2>研究视角，而非投资评分</h2><p class="muted-copy">缓存：${escapeHtml(profile.as_of)} · 来源任务：${escapeHtml(profile.analysis_id)}${stale ? " · 已超过建议 30 天更新周期" : ""}</p></div></div><div class="radar-layout"><div>${profileRadarSvg(profile.dimensions || [])}<p class="radar-note">“研究置信度”只表示资料与来源充分度，不代表上涨概率。</p></div><div class="radar-evidence">${(profile.dimensions || []).map((item) => `<article><div><b>${escapeHtml(item.label)}</b><strong>${quoteNumber(item.score, 0)}</strong><span class="data-status ${escapeHtml(item.data_status)}">${escapeHtml(item.data_status === "verified" ? "已核验" : item.data_status === "partial" ? "部分核验" : "资料缺口")}</span></div><p>${escapeHtml((item.evidence || []).join("；"))}</p><small>来源：${escapeHtml((item.source_refs || []).join(" · "))}</small></article>`).join("")}</div></div><div class="profile-summary"><b>研究摘要</b><p>${escapeHtml(profile.summary)}</p><div><span>主要风险：${escapeHtml((profile.key_risks || []).join("；") || "未结构化")}</span><span>下一验证：${escapeHtml((profile.next_validation || []).join("；") || "未结构化")}</span></div></div></section>`
+    : `<section class="profile-empty"><p class="kicker">RESEARCH RADAR</p><h2>${instrument.radar_supported ? "尚无可用的研究雷达" : "此标的暂不显示股票雷达"}</h2><p>${instrument.radar_supported ? escapeHtml(data.profile_error || "档案页不会从旧报告正文猜测分数。点击“生成完整研究”并确认后，系统才会用一次本机 Codex 研究产出可追溯缓存。") : "第一版只支持股票雷达，ETF 的研究报告、行情与历史关联仍可从工作台查看。"}</p></section>`;
+  const transactionRows = (data.transactions || []).length ? data.transactions.map((item) => `<li><b>${item.side === "buy" ? "买入" : "卖出"}</b><span>${quoteNumber(item.quantity, 4)} × ${currency}${quoteNumber(item.price, 3)} · ${escapeHtml(item.traded_at || item.recorded_at || "—")}</span></li>`).join("") : `<li class="empty">尚无该标的的本机交易流水。</li>`;
+  const analysisRows = (data.analyses || []).length ? data.analyses.map((item) => `<li><button data-open-instrument-analysis="${escapeHtml(item.id)}"><b>${escapeHtml(analysisLabel[item.analysis_type] || item.analysis_type || "分析")}</b><span>${escapeHtml(item.created_at || "—")} · ${escapeHtml(statusLabel[item.status] || item.status || "—")}</span></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</li>`).join("") : `<li class="empty">尚无关联分析任务。生成研究后会自动归档在这里。</li>`;
+  root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article><article><p class="kicker">RESEARCH TRAIL</p><h2>关联分析</h2><ul>${analysisRows}</ul></article></section>`;
+  $("#back-to-portfolio")?.addEventListener("click", () => showView("portfolio"));
+  $("#refresh-instrument-quote")?.addEventListener("click", () => void refreshInstrumentQuote());
+  $("#start-instrument-research")?.addEventListener("click", () => void startInstrumentResearch());
+  root.querySelectorAll("[data-open-instrument-analysis]").forEach((button) => button.addEventListener("click", () => {
+    state.selectedAnalysis = button.dataset.openInstrumentAnalysis;
+    showView("history");
+  }));
+}
+
+async function openInstrument(market, symbol) {
+  const normalized = String(symbol || "").trim().toUpperCase();
+  if (!normalized) { toast("请先填写有效证券代码"); return; }
+  state.market = market;
+  document.querySelectorAll(".market-tab").forEach((node) => node.classList.toggle("active", node.dataset.market === market));
+  state.instrument = null;
+  showView("instrument");
+  $("#instrument-profile").innerHTML = `<p class="empty-state">正在读取 ${escapeHtml(normalized)} 的本机档案…</p>`;
+  try {
+    state.instrument = await api(`/api/instruments/${encodeURIComponent(market)}/${encodeURIComponent(normalized)}`);
+    renderInstrumentProfile();
+  } catch (error) {
+    $("#instrument-profile").innerHTML = `<p class="empty-state">无法打开档案：${escapeHtml(error.message)}</p>`;
+  }
+}
+
+async function refreshInstrumentQuote() {
+  const market = state.instrument?.instrument?.market;
+  const symbol = state.instrument?.instrument?.symbol;
+  if (!market || !symbol) return;
+  await refreshMarketQuotes(market, { reload: false, notify: true });
+  await openInstrument(market, symbol);
+}
+
+async function startInstrumentResearch() {
+  const instrument = state.instrument?.instrument;
+  if (!instrument) return;
+  const confirmed = window.confirm(`确认使用本机 Codex 对 ${instrument.name}（${instrument.symbol}）生成完整深度研究吗？\n\n系统会冻结当前${marketLabel[instrument.market]}组合与观察池，并在新的任务档案中保存完整报告、来源留痕及可校验的股票雷达缓存。不会修改持仓、成本或交易流水。`);
+  if (!confirmed) return;
+  const button = $("#start-instrument-research");
+  if (button) { button.disabled = true; button.textContent = "正在创建研究…"; }
+  try {
+    const result = await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/research`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
+    toast("标的研究已创建；完成后请刷新档案查看报告与雷达缓存");
+    await loadAll();
+    await openInstrument(instrument.market, instrument.symbol);
+    if (result.record?.id) state.selectedAnalysis = result.record.id;
+  } catch (error) {
+    if (button) { button.disabled = false; button.textContent = "生成完整研究 →"; }
     toast(error.message);
   }
 }

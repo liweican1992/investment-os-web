@@ -68,6 +68,14 @@ RESEARCH_OUTPUT_SECTIONS = {
     "dividend-bank": ["分红可持续性", "资产质量与资本充足", "估值与股息率", "仓位纪律"],
 }
 
+PROFILE_DIMENSIONS = (
+    ("business_quality", "商业质量"),
+    ("valuation", "估值"),
+    ("financial_stability", "财务稳定性"),
+    ("volatility_risk", "波动风险"),
+    ("research_confidence", "研究置信度"),
+)
+
 
 def now() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -105,6 +113,7 @@ def workspace_paths(workspace: Path) -> dict[str, Path]:
         "exports": workspace / "exports",
         "backups": workspace / "backups",
         "logs": workspace / "logs",
+        "research_memory": workspace / "research-memory",
     }
 
 
@@ -513,9 +522,145 @@ def list_analyses(paths: dict[str, Path]) -> list[dict[str, Any]]:
     return sorted(records, key=lambda item: item.get("created_at", ""), reverse=True)
 
 
+def canonical_symbol(market: str, symbol: str) -> str:
+    """Return the stable, display-independent code used by every cross-link."""
+    cleaned = str(symbol or "").strip().upper().replace(" ", "")
+    if market == "a-share" and re.fullmatch(r"\d{6}", cleaned):
+        return cleaned
+    if market == "us" and re.fullmatch(r"[A-Z][A-Z0-9.^-]{0,19}", cleaned):
+        return cleaned
+    return ""
+
+
+def instrument_key(market: str, symbol: str) -> str:
+    canonical = canonical_symbol(market, symbol)
+    return f"{market}:{canonical}" if canonical else ""
+
+
 def target_symbol(market: str, target: str) -> str:
     match = re.search(r"\b\d{6}\b", target) if market == "a-share" else re.search(r"\b[A-Za-z][A-Za-z0-9.^-]{0,19}\b", target)
-    return match.group(0).upper() if match else ""
+    return canonical_symbol(market, match.group(0)) if match else ""
+
+
+def is_likely_stock(market: str, symbol: str, name: str = "") -> bool:
+    """Keep ETF radar out of the first release without claiming a full taxonomy."""
+    canonical = canonical_symbol(market, symbol)
+    upper_name = str(name or "").upper()
+    if market == "a-share":
+        return bool(re.fullmatch(r"(?:000|001|002|003|300|301|600|601|603|605|688|8\d\d)\d{3}", canonical))
+    return bool(canonical) and "ETF" not in upper_name and " FUND" not in upper_name
+
+
+def validate_stock_profile(document: Any, expected_key: str, expected_analysis_id: str) -> tuple[dict[str, Any] | None, str]:
+    """Validate model-produced radar data; never repair or invent a missing score."""
+    if not isinstance(document, dict):
+        return None, "未找到结构化股票档案"
+    if document.get("schema") != "investment-os/stock-profile-v1":
+        return None, "结构化档案 schema 不匹配"
+    if document.get("instrument_key") != expected_key or document.get("analysis_id") != expected_analysis_id:
+        return None, "结构化档案与本次标的或任务不匹配"
+    if not isinstance(document.get("as_of"), str) or not str(document.get("summary", "")).strip():
+        return None, "结构化档案缺少时间或研究摘要"
+    dimensions = document.get("dimensions")
+    if not isinstance(dimensions, list) or len(dimensions) != len(PROFILE_DIMENSIONS):
+        return None, "结构化档案维度不完整"
+    expected_labels = dict(PROFILE_DIMENSIONS)
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in dimensions:
+        if not isinstance(item, dict):
+            return None, "结构化档案维度格式无效"
+        key = str(item.get("key", ""))
+        score = item.get("score")
+        if key not in expected_labels or key in seen or not isinstance(score, (int, float)) or not 0 <= score <= 100:
+            return None, "结构化档案评分缺失或超出 0–100 范围"
+        evidence = item.get("evidence")
+        sources = item.get("source_refs")
+        if not isinstance(evidence, list) or not evidence or not isinstance(sources, list) or not sources:
+            return None, "结构化档案缺少证据或来源引用"
+        data_status = str(item.get("data_status", ""))
+        if data_status not in {"verified", "partial", "missing"}:
+            return None, "结构化档案缺少数据状态"
+        seen.add(key)
+        normalized.append({
+            "key": key,
+            "label": expected_labels[key],
+            "score": round(float(score), 1),
+            "evidence": [str(value) for value in evidence if str(value).strip()][:4],
+            "source_refs": [str(value) for value in sources if str(value).strip()][:6],
+            "data_status": data_status,
+        })
+    if seen != set(expected_labels):
+        return None, "结构化档案缺少固定雷达维度"
+    return {
+        "schema": document["schema"],
+        "instrument_key": expected_key,
+        "analysis_id": expected_analysis_id,
+        "as_of": document["as_of"],
+        "research_status": str(document.get("research_status") or "current"),
+        "summary": str(document["summary"]).strip(),
+        "dimensions": sorted(normalized, key=lambda item: [key for key, _ in PROFILE_DIMENSIONS].index(item["key"])),
+        "key_risks": [str(value) for value in document.get("key_risks", []) if str(value).strip()][:6],
+        "next_validation": [str(value) for value in document.get("next_validation", []) if str(value).strip()][:6],
+    }, ""
+
+
+def instrument_detail(paths: dict[str, Path], market: str, symbol: str) -> dict[str, Any]:
+    canonical = canonical_symbol(market, symbol)
+    if market not in {"a-share", "us"} or not canonical:
+        raise ValueError("标的市场或代码不正确")
+    key = instrument_key(market, canonical)
+    data = get_market_data(paths, market)
+    position = next((dict(item) for item in data.get("positions", []) if canonical_symbol(market, str(item.get("symbol", ""))) == canonical), None)
+    watch = next((dict(item) for item in data.get("watchlist", []) if canonical_symbol(market, str(item.get("symbol", ""))) == canonical), None)
+    name = str((position or watch or {}).get("name") or canonical)
+    refresh = data.get("last_quote_refresh") or {}
+    quote = dict((refresh.get("quotes") or {}).get(canonical) or {})
+    if not quote:
+        quote = {key_name: (position or watch or {}).get(key_name) for key_name in ("close", "previous_close", "change_pct", "quote_asof", "quote_provider")}
+    quote["close"] = quote.get("close", (position or watch or {}).get("close"))
+    quote["provider"] = quote.get("provider") or quote.get("quote_provider")
+    quote["as_of"] = quote.get("as_of") or quote.get("quote_asof") or refresh.get("fetched_at")
+    transactions = [
+        item for item in list_transactions(paths, market, limit=500)
+        if canonical_symbol(market, str(item.get("symbol", ""))) == canonical
+    ][:20]
+    analyses: list[dict[str, Any]] = []
+    profile = None
+    profile_error = ""
+    for record in list_analyses(paths):
+        if record.get("market") != market or target_symbol(market, str(record.get("target", ""))) != canonical:
+            continue
+        run_dir = analysis_path(paths, str(record.get("id", "")))
+        has_report = has_archived_report(record, resolve_report_file(run_dir))
+        analyses.append({
+            "id": record.get("id"), "created_at": record.get("created_at"), "analysis_type": record.get("analysis_type"),
+            "research_mode": record.get("research_mode"), "status": record.get("status"), "status_detail": record.get("status_detail"),
+            "has_archived_report": has_report,
+        })
+        if profile is None and run_dir and record.get("status") == "completed":
+            candidate, error = validate_stock_profile(read_json(run_dir / "stock-profile.json", None), key, str(record.get("id", "")))
+            if candidate:
+                profile = candidate
+            elif (run_dir / "stock-profile.json").exists() or record.get("profile_requested"):
+                profile_error = profile_error or error
+    status = "held" if position else "watching" if watch else "historical"
+    return {
+        "schema": "investment-os/instrument-detail-v1",
+        "instrument": {
+            "key": key, "market": market, "symbol": canonical, "name": name, "status": status,
+            "radar_supported": is_likely_stock(market, canonical, name),
+        },
+        "position": position,
+        "watch": watch,
+        "quote": quote,
+        "last_quote_refresh": refresh or None,
+        "transactions": transactions,
+        "analyses": analyses[:20],
+        "profile": profile,
+        "profile_error": profile_error,
+        "profile_freshness_days": 30,
+    }
 
 
 def execution_profile(analysis_type: str = "", network_supplement: bool = False) -> dict[str, Any]:
@@ -1333,6 +1478,30 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
     extra = record.get("notes") or "无额外说明。"
     mode = RESEARCH_MODES.get(str(record.get("research_mode", "deep")), RESEARCH_MODES["deep"])
     archive_file = result_file or context_file.with_name("result.md")
+    profile_instruction = ""
+    if record.get("profile_requested"):
+        profile_file = context_file.with_name("stock-profile.json")
+        profile_instruction = f"""
+本任务由“标的档案”发起。完成完整报告后，还必须写入 `{profile_file}`，只写一个有效 JSON 对象，不能包在 Markdown 代码块中。该文件是网页雷达的唯一来源，不能从报告中另行推断：
+{{
+  "schema": "investment-os/stock-profile-v1",
+  "instrument_key": "{record.get('instrument_key', '')}",
+  "analysis_id": "{record.get('id', '')}",
+  "as_of": "含时区的研究完成时间",
+  "research_status": "current 或 partial",
+  "summary": "不超过 120 字、带条件的研究结论",
+  "dimensions": [
+    {{"key":"business_quality","score":0-100,"evidence":["可核验事实"],"source_refs":["URL 或来源名称"],"data_status":"verified|partial|missing"}},
+    {{"key":"valuation","score":0-100,"evidence":["可核验事实"],"source_refs":["URL 或来源名称"],"data_status":"verified|partial|missing"}},
+    {{"key":"financial_stability","score":0-100,"evidence":["可核验事实"],"source_refs":["URL 或来源名称"],"data_status":"verified|partial|missing"}},
+    {{"key":"volatility_risk","score":0-100,"evidence":["可核验事实"],"source_refs":["URL 或来源名称"],"data_status":"verified|partial|missing"}},
+    {{"key":"research_confidence","score":0-100,"evidence":["资料充分度依据"],"source_refs":["URL 或来源名称"],"data_status":"verified|partial|missing"}}
+  ],
+  "key_risks": ["主要风险"],
+  "next_validation": ["下一验证条件"]
+}}
+每个维度都必须有独立证据和来源；“研究置信度”只表示资料与来源充分度，绝不表示上涨概率。若不能严格满足全部字段与证据要求，宁可不要写该 JSON；完整报告仍必须照常写入。
+"""
     if record["analysis_type"] == "morning":
         sources_file = research_sources_file or context_file.with_name("research-sources.md")
         return f"""这是一次网页工作台的 {market_label} 开盘前晨报，不是行情快照摘要。
@@ -1427,6 +1596,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 3. 输出适合保存到分析档案的 Markdown：执行摘要、逐标的要点、风险、下一步条件化纪律、数据局限。
 4. 不执行交易，不修改持仓或观察池文件；如建议动作，只表达为条件化研究结论。
 5. 完整 Markdown 正文必须在执行过程中写入 `{archive_file}`。最终聊天回复只提供一句交付摘要；该摘要会由 CLI 单独归档，绝不能覆盖完整报告。
+{profile_instruction}
 """
 
 
@@ -1538,6 +1708,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     stderr_path = run_dir / "stderr.log"
     result_meta_path = run_dir / "result-meta.json"
     research_sources_path = run_dir / "research-sources.md"
+    profile_path = run_dir / "stock-profile.json"
     record["status"] = "running"
     record["started_at"] = now()
     record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
@@ -1593,6 +1764,11 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         if not result_path.exists():
             raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
         completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
+        if record.get("profile_requested"):
+            profile, profile_error = validate_stock_profile(read_json(profile_path, None), str(record.get("instrument_key", "")), str(record.get("id", "")))
+            record["profile_status"] = "valid" if profile else "unavailable"
+            record["profile_error"] = profile_error
+            completed_detail = "完整研究已归档，股票雷达缓存已生成。" if profile else "完整研究已归档；结构化股票雷达缓存不可用，请查看报告与数据缺口。"
         record.update({"status": "completed", "completed_at": now(), "status_detail": completed_detail, "result_file": str(result_path.relative_to(paths["root"]))})
     except subprocess.TimeoutExpired as exc:
         timeout_stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
@@ -1631,6 +1807,13 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             "result_file": record.get("result_file"),
             "created_at": now(),
         }
+        if record.get("profile_requested"):
+            result_meta["stock_profile"] = {
+                "requested": True,
+                "status": record.get("profile_status", "unavailable"),
+                "error": record.get("profile_error", ""),
+                "file": profile_path.name if profile_path.is_file() else None,
+            }
         with WRITE_LOCK:
             write_json(execution_path, execution)
             write_json(result_meta_path, result_meta)
@@ -1758,6 +1941,11 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 term = query.get("q", [""])[0]
                 self.send_json(search_instruments(market, term))
                 return
+            if parsed.path.startswith("/api/instruments/"):
+                parts = parsed.path.split("/")
+                if len(parts) == 5:
+                    self.send_json(instrument_detail(self.paths, parts[3], parts[4]))
+                    return
             if parsed.path == "/api/analyses":
                 self.send_json({"items": list_analyses(self.paths)})
                 return
@@ -1868,6 +2056,45 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 else:
                     raise ValueError("不支持的市场")
                 self.send_json({"ok": True, "snapshot": snapshot, "updated_positions": len(portfolio.get("positions", [])), "quoted_instruments": len(snapshot.get("quotes", {}))})
+                return
+            if self.path.startswith("/api/instruments/") and self.path.endswith("/research"):
+                parts = self.path.split("/")
+                if len(parts) != 6:
+                    raise ValueError("标的研究路径不正确")
+                market, symbol = parts[3], canonical_symbol(parts[3], parts[4])
+                if market not in {"a-share", "us"} or not symbol:
+                    raise ValueError("标的市场或代码不正确")
+                if body.get("confirmed") is not True:
+                    raise ValueError("请先确认后再创建标的研究任务")
+                detail = instrument_detail(self.paths, market, symbol)
+                instrument = detail["instrument"]
+                if not instrument["radar_supported"]:
+                    raise ValueError("第一版股票雷达暂不支持 ETF；仍可在手动分析中发起普通研究")
+                target = f"{symbol} / {instrument['name']}"
+                preflight = analysis_preflight(self.paths, market, "research", target, "deep")
+                if not preflight["can_start"]:
+                    raise ValueError("；".join(preflight["errors"]))
+                run_id = uuid.uuid4().hex[:12]
+                run_dir = self.paths["analyses"] / today() / run_id
+                run_dir.mkdir(parents=True, exist_ok=False)
+                record = {
+                    "id": run_id, "market": market, "analysis_type": "research", "research_mode": "deep",
+                    "research_mode_label": RESEARCH_MODES["deep"]["label"], "research_bundle_id": "",
+                    "target": target, "notes": str(body.get("notes", "")).strip(), "instrument_key": instrument["key"],
+                    "profile_requested": True, "created_at": now(), "queued_at": now(), "status": "queued",
+                    "status_detail": f"标的档案研究已创建，正在队列中等待本机 Codex 执行（当前前方约 {queue_position()} 项）。",
+                    "execution_profile": preflight["execution_profile"],
+                }
+                context = {
+                    "schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record,
+                    "market_data": get_market_data(self.paths, market), "research_data": None,
+                    "context_manifest": [{"id": instrument["key"], "kind": "instrument", "required": True, "selected_by": "instrument-profile"}],
+                }
+                with WRITE_LOCK:
+                    write_json(run_dir / "record.json", record)
+                    write_json(run_dir / "context.json", context)
+                enqueue_analysis(self.paths, run_dir)
+                self.send_json({"ok": True, "record": record}, HTTPStatus.ACCEPTED)
                 return
             if self.path == "/api/transactions":
                 market = str(body.get("market", ""))
