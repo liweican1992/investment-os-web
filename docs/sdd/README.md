@@ -39,6 +39,7 @@
 ## 当前迭代
 
 - 基线版本：`v0.6.7`
-- 下一主题：研究记忆中枢（`RM-01` 至 `RM-06`）
+- 本地分发基础：`DIST-01`，计划见 [2026-07-30-local-distribution-foundation.md](../plans/2026-07-30-local-distribution-foundation.md)
+- 下一产品主题：研究记忆中枢（`RM-01` 至 `RM-06`）
 - 实施计划：[2026-07-30-research-memory-hub.md](../plans/2026-07-30-research-memory-hub.md)
-
+- 云端前置决策：[ADR-0001](decisions/ADR-0001-portable-core-and-isolated-execution.md)

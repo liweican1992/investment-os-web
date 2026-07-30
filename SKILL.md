@@ -36,6 +36,7 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 - 项目的需求、架构、优先级和实施计划分别维护在 `docs/sdd/PRD.md`、`docs/sdd/architecture.md`、`docs/sdd/backlog.md` 与 `docs/plans/`；完整流程见 `docs/sdd/README.md`。
 - 新功能或行为变更先找到或新增 Backlog 编号，明确验收标准和数据边界，再修改实现；完成后回写验证证据、版本记录和 Changelog。
 - 研究记忆、报告洞见和决策卡均是可追溯的辅助层，不能覆盖 `portfolios/` 与 `journal/` 中的用户事实，也不能修改已经完成的分析档案。
+- 分发时只包含源码、Skill、示例和版本清单；不包含用户工作区、持仓、报告、日志、OpenBB 缓存或 Codex 登录态。云端演进必须遵循 `docs/sdd/decisions/ADR-0001-portable-core-and-isolated-execution.md` 的存储、执行器与租户隔离边界。
 
 ## 分析运行
 
