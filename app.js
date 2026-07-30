@@ -344,8 +344,8 @@ function updateAnalysisForm() {
     ? `本次将优先调用 ${mode.skill}；填写目标与特别关注点后，系统会冻结该市场组合与观察池。`
     : type === "close-review"
       ? `确认后会刷新 A 股收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。${$("#close-review-network").checked ? " 已启用联网补充层，外部资料不会覆盖冻结事实。" : ""}`
-      : "晨报会直接使用当前真实持仓、观察池和已保存行情快照，无需填写额外内容。";
-  const label = isResearch ? "开始深度研究" : type === "close-review" ? "刷新行情并开始复盘" : "生成晨报";
+      : "晨报会先刷新并冻结当前市场行情；本机 Codex 随后联网核验持仓新闻、公告、财报日历与隔夜驱动。外部资料会留痕，但不覆盖真实组合事实。";
+  const label = isResearch ? "开始深度研究" : type === "close-review" ? "刷新行情并开始复盘" : "刷新行情并生成晨报";
   $("#analysis-form-note").innerHTML = `<span>◎</span> ${copy}`;
   $("#analysis-submit-label").textContent = label;
 }
@@ -535,7 +535,7 @@ function preflightFacts(preflight) {
 
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
-  const frozenNote = payload.analysis_type === "research" ? "组合、观察池和网页行情会冻结为不可覆盖的输入事实；本机 Codex 将联网补齐公司公开资料，并把外部来源与核验状态写入本次分析档案。" : payload.network_supplement ? "这份行情会作为不可覆盖的组合与收盘事实冻结。Codex 可联网补充公告、新闻和行业资料，并记录 URL 与时间；外部资料不会替换任何持仓、成本、价格、市值或指数。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
+  const frozenNote = payload.analysis_type === "research" ? "组合、观察池和网页行情会冻结为不可覆盖的输入事实；本机 Codex 将联网补齐公司公开资料，并把外部来源与核验状态写入本次分析档案。" : payload.analysis_type === "morning" ? "这份行情会作为不可覆盖的组合与市场事实冻结。Codex 会联网核验隔夜驱动、逐项持仓新闻/公告、财报日历与观察池事件，并把 URL、时间和核验状态归档；外部资料不会替换任何持仓、成本、价格、市值或指数。" : payload.network_supplement ? "这份行情会作为不可覆盖的组合与收盘事实冻结。Codex 可联网补充公告、新闻和行业资料，并记录 URL 与时间；外部资料不会替换任何持仓、成本、价格、市值或指数。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
   const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
   const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
   const refreshButton = payload.analysis_type !== "research" && !preflight.quotes_refreshed ? `<button id="refresh-preflight-quotes" class="outline-button">刷新最新行情</button>` : "";
@@ -564,8 +564,8 @@ async function startAnalysis(event) {
     const analysisType = $("#analysis-type").value;
     const isResearch = analysisType === "research";
     const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "", research_mode: isResearch ? $("#research-mode").value : "", network_supplement: analysisType === "close-review" && $("#close-review-network").checked };
-    const refreshQuotes = isResearch || (payload.market === "a-share" && analysisType === "close-review");
-    if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : "正在获取最新收盘行情…"; }
+    const refreshQuotes = isResearch || analysisType === "morning" || (payload.market === "a-share" && analysisType === "close-review");
+    if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : analysisType === "morning" ? "正在获取晨报行情快照…" : "正在获取最新收盘行情…"; }
     const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes }) });
     if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
     showPreflight(payload, preflight);
