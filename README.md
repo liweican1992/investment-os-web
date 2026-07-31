@@ -31,6 +31,12 @@ python3 scripts/install-bundled-skills.py
 python3 scripts/install-bundled-skills.py --replace
 ```
 
+当前电脑若只需让网页切换到新晨报契约、又不希望改动其他已安装 Skills，可只安装该入口：
+
+```bash
+python3 scripts/install-bundled-skills.py --only investment-os-morning-brief
+```
+
 也可指定同事自己的 Codex Skills 目录：`python3 scripts/install-bundled-skills.py --target /path/to/skills`。安装过程只复制 `skills/manifest.json` 声明的 Skill 定义与必要脚本，绝不复制持仓、分析档案、行情缓存、`.env`、密钥或 Codex 登录态。
 
 程序只监听本机回环地址。首次启动会创建：

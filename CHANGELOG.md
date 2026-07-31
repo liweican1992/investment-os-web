@@ -4,7 +4,7 @@
 
 - 将网页实际使用的投研 Skills、框架依赖和 Uzi 深度分析引擎收敛到仓库 `skills/`，并以 `skills/manifest.json` 管理可安装清单；复盘仍保留本项目的网页专用版本。
 - 新增 `$investment-os-morning-brief`：网页晨报现在有独立、可版本化的行动型正文契约，保留联网核验、持仓事实边界与来源留痕，避免依赖开发机上可变的通用晨报 Skill。
-- 新增 `scripts/install-bundled-skills.py`：支持 `--dry-run` 和显式 `--replace`，默认不覆盖同事已有 Skill；安装包不携带任何个人工作区、报告、缓存、密钥或 Codex 登录态。
+- 新增 `scripts/install-bundled-skills.py`：支持 `--dry-run`、`--only` 和显式 `--replace`，默认不覆盖同事已有 Skill；安装包不携带任何个人工作区、报告、缓存、密钥或 Codex 登录态。
 
 ## 0.6.11 — 2026-07-31
 

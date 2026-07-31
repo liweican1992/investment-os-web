@@ -55,6 +55,7 @@ def main() -> int:
     parser.add_argument("--target", default=str(DEFAULT_TARGET), help="Codex Skills 目录，默认 ~/.codex/skills")
     parser.add_argument("--dry-run", action="store_true", help="只显示计划，不写入文件")
     parser.add_argument("--replace", action="store_true", help="明确覆盖同名已安装 Skill")
+    parser.add_argument("--only", nargs="+", metavar="SKILL", help="只安装指定的一个或多个清单内 Skill")
     args = parser.parse_args()
 
     root = bundle_root()
@@ -65,7 +66,12 @@ def main() -> int:
         print(f"错误：{error}", file=sys.stderr)
         return 2
 
-    names = [item["name"] for item in manifest["skills"]]
+    all_names = [item["name"] for item in manifest["skills"]]
+    names = args.only or all_names
+    unknown = sorted(set(names) - set(all_names))
+    if unknown:
+        print("错误：--only 包含不在清单中的 Skill：" + ", ".join(unknown), file=sys.stderr)
+        return 2
     conflicts = [name for name in names if (target / name).exists()]
     if conflicts and not args.replace:
         print("发现同名 Skill，默认不会覆盖：" + ", ".join(conflicts), file=sys.stderr)
