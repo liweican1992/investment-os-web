@@ -5,7 +5,7 @@
 | ID | 需求 | 优先级 | 目标版本 | 状态 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
 | DIST-01 | 可分发的大 Skill / Git 仓库与干净本地安装 | P0 | v0.7 | planned | 可携带工作区契约 |
-| DIST-02 | 内置投研 Skill 包、可审计安装器与网页晨报契约 | P0 | v0.6.12 | in-progress | DIST-01、MB-01 |
+| DIST-02 | 内置投研 Skill 包、可审计安装器与网页晨报契约 | P0 | v0.6.12 | verified | DIST-01、MB-01 |
 | DL-01 | 全功能数据联动、稳定 ID 与可追溯引用链 | P0 | v0.7 | confirmed | 工作区对象契约 |
 | MD-01 | 可追溯行情源适配器：OpenBB 优先、Yahoo 降级 | P1 | v0.6.9 | in-progress | OpenBB 本机 API、行情快照契约 |
 | CR-01 | A 股行动型收盘复盘与冻结交易纪律校验 | P0 | v0.6.8 | in-progress | 冻结快照、交易流水 |
