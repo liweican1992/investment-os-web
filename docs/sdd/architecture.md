@@ -16,6 +16,12 @@ Python 本地服务（server.py）
 
 服务只监听本机地址。程序仓库不包含用户持仓、报告、工作区日志或 API 密钥；用户工作区为运行时数据位置。
 
+### 本机执行并发（OPS-01）
+
+`ANALYSIS_QUEUE` 是进程内待领取队列；服务启动时默认启动两个独立的 daemon worker。每个 worker 从队列领取一项后，才调用一个 Codex CLI 子进程，因此同一任务不会被重复执行；短暂的 `record.json` 状态写入仍由 `WRITE_LOCK` 保护。`INVESTMENT_OS_ANALYSIS_CONCURRENCY` 可在启动前配置为 1–4，缺失或无效值回退为 2。`queue_depth` 仅指尚未领取的项目，`analysis_concurrency` 指当前进程配置的 worker 容量。
+
+任务之间不共享工作目录：每次运行继续只写入 `analyses/YYYY-MM-DD/<run-id>/` 下的 `context.json`、执行日志、来源和报告。未来托管版可将这一并发容量替换为租户级配额和分布式 worker，但不得改变单个 `AnalysisJob` 的目录隔离与归档契约。
+
 ## 2. 可携带的核心与可替换适配器
 
 当前实现是轻量单体服务，适合本地分发和快速迭代；不提前拆微服务。为支持两个阶段目标，后续功能必须依赖稳定的领域对象和任务档案契约，而不是浏览器、本机路径或 `subprocess` 的细节。

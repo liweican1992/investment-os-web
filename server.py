@@ -35,6 +35,9 @@ WRITE_LOCK = threading.RLock()
 ANALYSIS_QUEUE: queue.Queue[tuple[dict[str, Path], Path]] = queue.Queue()
 ANALYSIS_WORKER_STARTED = False
 ANALYSIS_WORKER_LOCK = threading.Lock()
+ANALYSIS_WORKER_COUNT = 0
+DEFAULT_ANALYSIS_CONCURRENCY = 2
+MAX_ANALYSIS_CONCURRENCY = 4
 EXECUTION_PROFILE_CACHE: dict[str, Any] = {}
 EXECUTION_PROFILE_CHECKED_AT = 0.0
 OPENBB_STATUS_CACHE: dict[str, Any] = {}
@@ -1684,12 +1687,27 @@ def queue_position() -> int:
     return ANALYSIS_QUEUE.qsize()
 
 
+def analysis_worker_count() -> int:
+    """Return the bounded local Codex worker capacity.
+
+    Two concurrent tasks is the local default.  A user can lower it for a
+    smaller machine or raise it (up to the conservative hard cap) through an
+    environment variable without changing the portable project files.
+    """
+    raw_value = os.environ.get("INVESTMENT_OS_ANALYSIS_CONCURRENCY", "").strip()
+    try:
+        requested = int(raw_value) if raw_value else DEFAULT_ANALYSIS_CONCURRENCY
+    except ValueError:
+        requested = DEFAULT_ANALYSIS_CONCURRENCY
+    return max(1, min(requested, MAX_ANALYSIS_CONCURRENCY))
+
+
 def enqueue_analysis(paths: dict[str, Path], run_dir: Path) -> None:
     ANALYSIS_QUEUE.put((paths, run_dir))
 
 
 def analysis_worker() -> None:
-    """Run exactly one Codex process at a time, preserving local CPU and logs."""
+    """Run one queued task at a time; each worker owns one Codex process."""
     while True:
         paths, run_dir = ANALYSIS_QUEUE.get()
         try:
@@ -1701,11 +1719,17 @@ def analysis_worker() -> None:
 
 
 def start_analysis_worker() -> None:
-    global ANALYSIS_WORKER_STARTED
+    global ANALYSIS_WORKER_STARTED, ANALYSIS_WORKER_COUNT
     with ANALYSIS_WORKER_LOCK:
         if ANALYSIS_WORKER_STARTED:
             return
-        threading.Thread(target=analysis_worker, name="investment-os-analysis-worker", daemon=True).start()
+        ANALYSIS_WORKER_COUNT = analysis_worker_count()
+        for worker_number in range(1, ANALYSIS_WORKER_COUNT + 1):
+            threading.Thread(
+                target=analysis_worker,
+                name=f"investment-os-analysis-worker-{worker_number}",
+                daemon=True,
+            ).start()
         ANALYSIS_WORKER_STARTED = True
 
 
@@ -1974,7 +1998,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         query = parse_qs(parsed.query)
         try:
             if parsed.path == "/api/health":
-                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "time": now()})
+                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "analysis_concurrency": ANALYSIS_WORKER_COUNT or analysis_worker_count(), "time": now()})
                 return
             if parsed.path == "/api/openbb/status":
                 self.send_json(openbb_status(self.paths, refresh=True))
@@ -1995,6 +2019,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                         "recent_analyses": list_analyses(self.paths)[:8],
                         "codex_found": bool(shutil.which("codex")),
                         "queue_depth": queue_position(),
+                        "analysis_concurrency": ANALYSIS_WORKER_COUNT or analysis_worker_count(),
                         "updated_at": now(),
                     }
                 )
@@ -2149,7 +2174,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "research_mode_label": RESEARCH_MODES["deep"]["label"], "research_bundle_id": "",
                     "target": target, "notes": str(body.get("notes", "")).strip(), "instrument_key": instrument["key"],
                     "profile_requested": True, "created_at": now(), "queued_at": now(), "status": "queued",
-                    "status_detail": f"标的档案研究已创建，正在队列中等待本机 Codex 执行（当前前方约 {queue_position()} 项）。",
+                    "status_detail": f"标的档案研究已创建，正在等待可用的本机 Codex worker（默认并发 {ANALYSIS_WORKER_COUNT or analysis_worker_count()}；当前前方约 {queue_position()} 项）。",
                     "execution_profile": preflight["execution_profile"],
                 }
                 context = {
@@ -2410,7 +2435,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "created_at": now(),
                     "queued_at": now(),
                     "status": "queued",
-                    "status_detail": f"输入快照已冻结，正在队列中等待本机 Codex 执行（当前前方约 {queue_position()} 项）。",
+                    "status_detail": f"输入快照已冻结，正在等待可用的本机 Codex worker（默认并发 {ANALYSIS_WORKER_COUNT or analysis_worker_count()}；当前前方约 {queue_position()} 项）。",
                 }
                 current_market_data = get_market_data(self.paths, market)
                 context = {
