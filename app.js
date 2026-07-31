@@ -767,8 +767,14 @@ function renderInstrumentProfile() {
     ? `<section class="radar-section"><div class="section-heading compact"><div><p class="kicker">RESEARCH RADAR</p><h2>研究视角，而非投资评分</h2><p class="muted-copy">缓存：${escapeHtml(profile.as_of)} · 来源任务：${escapeHtml(profile.analysis_id)}${stale ? " · 已超过建议 30 天更新周期" : ""}</p></div></div><div class="radar-layout"><div>${profileRadarSvg(profile.dimensions || [])}<p class="radar-note">“研究置信度”只表示资料与来源充分度，不代表上涨概率。</p></div><div class="radar-evidence">${(profile.dimensions || []).map((item) => `<article><div><b>${escapeHtml(item.label)}</b><strong>${quoteNumber(item.score, 0)}</strong><span class="data-status ${escapeHtml(item.data_status)}">${escapeHtml(item.data_status === "verified" ? "已核验" : item.data_status === "partial" ? "部分核验" : "资料缺口")}</span></div><p>${escapeHtml((item.evidence || []).join("；"))}</p><small>来源：${escapeHtml((item.source_refs || []).join(" · "))}</small></article>`).join("")}</div></div><div class="profile-summary"><b>研究摘要</b><p>${escapeHtml(profile.summary)}</p><div><span>主要风险：${escapeHtml((profile.key_risks || []).join("；") || "未结构化")}</span><span>下一验证：${escapeHtml((profile.next_validation || []).join("；") || "未结构化")}</span></div></div></section>`
     : `<section class="profile-empty"><p class="kicker">RESEARCH RADAR</p><h2>${instrument.radar_supported ? "尚无可用的研究雷达" : "此标的暂不显示股票雷达"}</h2><p>${instrument.radar_supported ? escapeHtml(data.profile_error || "档案页不会从旧报告正文猜测分数。点击“生成完整研究”并确认后，系统才会用一次本机 Codex 研究产出可追溯缓存。") : "第一版只支持股票雷达，ETF 的研究报告、行情与历史关联仍可从工作台查看。"}</p></section>`;
   const transactionRows = (data.transactions || []).length ? data.transactions.map((item) => `<li><b>${item.side === "buy" ? "买入" : "卖出"}</b><span>${quoteNumber(item.quantity, 4)} × ${currency}${quoteNumber(item.price, 3)} · ${escapeHtml(item.traded_at || item.recorded_at || "—")}</span></li>`).join("") : `<li class="empty">尚无该标的的本机交易流水。</li>`;
-  const analysisRows = (data.analyses || []).length ? data.analyses.map((item) => `<li><button data-open-instrument-analysis="${escapeHtml(item.id)}"><b>${escapeHtml(analysisLabel[item.analysis_type] || item.analysis_type || "分析")}</b><span>${escapeHtml(item.created_at || "—")} · ${escapeHtml(statusLabel[item.status] || item.status || "—")}</span></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</li>`).join("") : `<li class="empty">尚无关联分析任务。生成研究后会自动归档在这里。</li>`;
-  root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article><article><p class="kicker">RESEARCH TRAIL</p><h2>关联分析</h2><ul>${analysisRows}</ul></article></section>`;
+  const analyses = data.analyses || [];
+  const analysisRows = analyses.length ? analyses.map((item) => {
+    const mode = item.analysis_type === "research" ? researchModes[item.research_mode]?.label : "";
+    const detail = item.status_detail || "未记录任务摘要；可打开归档查看详情。";
+    return `<article class="instrument-analysis-row" data-analysis-history-type="${escapeHtml(item.analysis_type || "other")}" data-analysis-history-association="${escapeHtml(item.association || "unknown")}"><button data-open-instrument-analysis="${escapeHtml(item.id)}"><div class="analysis-history-row-top"><span class="association-badge ${escapeHtml(item.association || "unknown")}">${escapeHtml(item.association_label || "关联任务")}</span><span class="analysis-history-time">${escapeHtml(item.created_at || "—")}</span></div><b>${escapeHtml(analysisLabel[item.analysis_type] || item.analysis_type || "分析")}${mode ? ` · ${escapeHtml(mode)}` : ""}</b><span class="analysis-history-meta">${escapeHtml(statusLabel[item.status] || item.status || "—")}</span><small>${escapeHtml(detail)}</small></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</article>`;
+  }).join("") : `<p class="empty-state compact">尚无关联分析任务。后续研究、晨报或复盘冻结该标的时会自动出现在这里。</p>`;
+  const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按冻结输入关联；“目标研究”是直接研究该标的，“结构化提及”来自报告索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">单股深度研究</option><option value="morning">晨报</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">结构化提及</option><option value="position">冻结持仓</option><option value="watchlist">冻结观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
+  root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article></section>${analysisHistory}`;
   $("#back-to-portfolio")?.addEventListener("click", () => showView("portfolio"));
   $("#refresh-instrument-quote")?.addEventListener("click", () => void refreshInstrumentQuote());
   $("#start-instrument-research")?.addEventListener("click", () => void startInstrumentResearch());
@@ -776,6 +782,25 @@ function renderInstrumentProfile() {
     state.selectedAnalysis = button.dataset.openInstrumentAnalysis;
     showView("history");
   }));
+  const analysisTypeFilter = $("#instrument-analysis-type-filter");
+  const associationFilter = $("#instrument-analysis-association-filter");
+  const applyAnalysisHistoryFilter = () => {
+    const selectedType = analysisTypeFilter?.value || "all";
+    const selectedAssociation = associationFilter?.value || "all";
+    const rows = Array.from(root.querySelectorAll(".instrument-analysis-row"));
+    const visible = rows.filter((row) => {
+      const typeMatch = selectedType === "all" || row.dataset.analysisHistoryType === selectedType;
+      const associationMatch = selectedAssociation === "all" || row.dataset.analysisHistoryAssociation === selectedAssociation;
+      row.hidden = !(typeMatch && associationMatch);
+      return typeMatch && associationMatch;
+    });
+    const count = $("#instrument-analysis-history-count");
+    if (count) count.textContent = visible.length === rows.length ? `${rows.length} 条` : `${visible.length} / ${rows.length} 条`;
+    const empty = $("#instrument-analysis-history-empty");
+    if (empty) empty.hidden = visible.length > 0;
+  };
+  analysisTypeFilter?.addEventListener("change", applyAnalysisHistoryFilter);
+  associationFilter?.addEventListener("change", applyAnalysisHistoryFilter);
 }
 
 async function openInstrument(market, symbol) {

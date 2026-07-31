@@ -542,6 +542,78 @@ def target_symbol(market: str, target: str) -> str:
     return canonical_symbol(market, match.group(0)) if match else ""
 
 
+ANALYSIS_ASSOCIATIONS = {
+    "target": {"label": "目标研究", "priority": 4},
+    "insight": {"label": "结构化提及", "priority": 3},
+    "position": {"label": "冻结持仓", "priority": 2},
+    "watchlist": {"label": "冻结观察池", "priority": 1},
+}
+
+
+def snapshot_contains_symbol(items: Any, market: str, symbol: str) -> bool:
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and canonical_symbol(market, str(item.get("symbol", ""))) == symbol
+        for item in items
+    )
+
+
+def analysis_association(paths: dict[str, Path], record: dict[str, Any], market: str, symbol: str) -> str:
+    """Classify an archive link from declared task inputs, never report-text guessing."""
+    key = instrument_key(market, symbol)
+    direct_target = target_symbol(market, str(record.get("target", ""))) == symbol or record.get("instrument_key") == key
+    if direct_target:
+        return "target"
+    run_dir = analysis_path(paths, str(record.get("id", "")))
+    if not run_dir:
+        return ""
+    insights = read_json(run_dir / "insights.json", {})
+    insight_keys = insights.get("instrument_keys") if isinstance(insights, dict) else None
+    if isinstance(insight_keys, list) and key in insight_keys:
+        return "insight"
+    context = read_json(run_dir / "context.json", {})
+    market_data = context.get("market_data") if isinstance(context, dict) else {}
+    if not isinstance(market_data, dict):
+        return ""
+    if snapshot_contains_symbol(market_data.get("positions"), market, symbol):
+        return "position"
+    if snapshot_contains_symbol(market_data.get("watchlist"), market, symbol):
+        return "watchlist"
+    return ""
+
+
+def instrument_analysis_history(paths: dict[str, Path], market: str, symbol: str) -> list[dict[str, Any]]:
+    """List immutable analysis archives linked by explicit target or frozen input."""
+    canonical = canonical_symbol(market, symbol)
+    if market not in {"a-share", "us"} or not canonical:
+        return []
+    history: list[dict[str, Any]] = []
+    for record in list_analyses(paths):
+        if record.get("market") != market:
+            continue
+        association = analysis_association(paths, record, market, canonical)
+        if not association:
+            continue
+        run_dir = analysis_path(paths, str(record.get("id", "")))
+        status_detail = str(record.get("status_detail") or "").strip()
+        history.append({
+            "id": record.get("id"),
+            "created_at": record.get("created_at"),
+            "analysis_type": record.get("analysis_type"),
+            "research_mode": record.get("research_mode"),
+            "status": record.get("status"),
+            "status_detail": status_detail[:180],
+            "association": association,
+            "association_label": ANALYSIS_ASSOCIATIONS[association]["label"],
+            "direct_target": association == "target",
+            "has_archived_report": has_archived_report(record, resolve_report_file(run_dir)),
+        })
+    return sorted(
+        history,
+        key=lambda item: (str(item.get("created_at") or ""), ANALYSIS_ASSOCIATIONS[item["association"]]["priority"]),
+        reverse=True,
+    )
+
+
 def is_likely_stock(market: str, symbol: str, name: str = "") -> bool:
     """Keep ETF radar out of the first release without claiming a full taxonomy."""
     canonical = canonical_symbol(market, symbol)
@@ -625,19 +697,13 @@ def instrument_detail(paths: dict[str, Path], market: str, symbol: str) -> dict[
         item for item in list_transactions(paths, market, limit=500)
         if canonical_symbol(market, str(item.get("symbol", ""))) == canonical
     ][:20]
-    analyses: list[dict[str, Any]] = []
+    analyses = instrument_analysis_history(paths, market, canonical)
     profile = None
     profile_error = ""
     for record in list_analyses(paths):
         if record.get("market") != market or target_symbol(market, str(record.get("target", ""))) != canonical:
             continue
         run_dir = analysis_path(paths, str(record.get("id", "")))
-        has_report = has_archived_report(record, resolve_report_file(run_dir))
-        analyses.append({
-            "id": record.get("id"), "created_at": record.get("created_at"), "analysis_type": record.get("analysis_type"),
-            "research_mode": record.get("research_mode"), "status": record.get("status"), "status_detail": record.get("status_detail"),
-            "has_archived_report": has_report,
-        })
         if profile is None and run_dir and record.get("status") == "completed":
             candidate, error = validate_stock_profile(read_json(run_dir / "stock-profile.json", None), key, str(record.get("id", "")))
             if candidate:
@@ -656,7 +722,7 @@ def instrument_detail(paths: dict[str, Path], market: str, symbol: str) -> dict[
         "quote": quote,
         "last_quote_refresh": refresh or None,
         "transactions": transactions,
-        "analyses": analyses[:20],
+        "analyses": analyses[:100],
         "profile": profile,
         "profile_error": profile_error,
         "profile_freshness_days": 30,

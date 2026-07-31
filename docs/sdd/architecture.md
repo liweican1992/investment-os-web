@@ -83,6 +83,10 @@ analyses/<date>/<run-id>/
 
 `insights.json` 是原报告的索引，不替代原报告。建议字段：`schema`、`analysis_id`、`instrument_keys`、`created_at`、`parse_status`、`conclusion`、`thesis_points[]`、`risks[]`、`conditions[]`、`verification_items[]`、`source_refs[]`。未知值必须是缺失/待解析，不能由服务端补造。
 
+### AH-01 分析历史关联
+
+档案读取端以 `InstrumentKey` 扫描不可变的 `record.json`、`context.json` 与可选 `insights.json`，按下列优先级建立只读关联：直接研究目标、`insights.instrument_keys[]`、冻结持仓、冻结观察池。关联行保存的只是任务 ID、类型、时间、状态、关联方式和报告存在性；报告正文不参与关键词匹配，也不被复制或写回。缺少或损坏 `context.json` 的非目标任务不关联。
+
 ### 引用完整性（DL-01）
 
 所有新增对象都必须携带自己的 `id`、`schema`、`created_at` 与上游 `refs[]`。引用仅存 ID 和必要的显示摘要，不能复制并当作新的事实来源：
