@@ -1506,7 +1506,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
         sources_file = research_sources_file or context_file.with_name("research-sources.md")
         return f"""这是一次网页工作台的 {market_label} 开盘前晨报，不是行情快照摘要。
 
-必须先读取并严格遵循 `$portfolio-intelligence-hub` 的“晨报”流程；不得以泛化新闻摘要、价格复述或“数据不足”替代该流程。对明显异动的标的，必须按 `$news-pulse` 的事件归因方法补充时间线。
+必须先读取并严格遵循 `$investment-os-morning-brief`；它定义了网页晨报的行动型正文契约、联网核验与来源留痕规则。可参考 `$portfolio-intelligence-hub` 协调其他投研框架，但不得以泛化新闻摘要、价格复述或“数据不足”替代本晨报 Skill。对明显异动的标的，必须按 `$news-pulse` 的事件归因方法补充时间线。
 
 本次冻结输入快照：{context_file}
 额外关注：{extra}

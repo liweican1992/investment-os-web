@@ -1,0 +1,4 @@
+interface:
+  display_name: "A股日度决策与回测"
+  short_description: "记录收盘快照和可验证决策，并复核1/3/5日价格结果"
+  default_prompt: "Use $daily-decision-review to record today’s A-share close snapshot and decision changes."

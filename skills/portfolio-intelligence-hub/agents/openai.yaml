@@ -1,0 +1,4 @@
+interface:
+  display_name: "投资研究中枢"
+  short_description: "统一晨报持仓复盘决策台账和深度研究的个人投资工作流"
+  default_prompt: "Use $portfolio-intelligence-hub to run today’s investment operating workflow."

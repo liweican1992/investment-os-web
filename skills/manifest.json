@@ -1,0 +1,45 @@
+{
+  "schema": "investment-os/bundled-skills-v1",
+  "bundle_version": "0.6.12",
+  "description": "Portable investment Skill sources used by Investment OS Web. No workspace, reports, credentials, caches, or Codex login state are included.",
+  "install_policy": {
+    "default_overwrite": false,
+    "requires_explicit_replace": true,
+    "excluded_patterns": [
+      ".git",
+      ".DS_Store",
+      "__pycache__",
+      "*.pyc",
+      ".cache",
+      ".env",
+      "reports"
+    ]
+  },
+  "skills": [
+    {"name": "investment-os-morning-brief", "role": "web-morning", "required_by": ["morning"]},
+    {"name": "portfolio-intelligence-hub", "role": "workflow-router", "required_by": ["morning", "research"]},
+    {"name": "a-share-portfolio-close-review", "role": "web-close-review", "required_by": ["close-review"]},
+    {"name": "investment-research", "role": "research-primary", "required_by": ["research:deep"]},
+    {"name": "investment-checklist", "role": "research-primary", "required_by": ["research:buy-check"]},
+    {"name": "industry-research", "role": "research-primary", "required_by": ["research:industry"]},
+    {"name": "earnings-review", "role": "research-primary", "required_by": ["research:earnings"]},
+    {"name": "news-pulse", "role": "research-primary", "required_by": ["morning", "research:news"]},
+    {"name": "management-deep-dive", "role": "research-primary", "required_by": ["research:management"]},
+    {"name": "quality-screen", "role": "research-primary", "required_by": ["research:quality"]},
+    {"name": "thesis-tracker", "role": "research-primary", "required_by": ["research:thesis"]},
+    {"name": "a-share-dividend-bank", "role": "research-primary", "required_by": ["research:bank"]},
+    {"name": "portfolio-review", "role": "supporting-framework", "required_by": ["morning", "portfolio"]},
+    {"name": "financial-data", "role": "supporting-framework", "required_by": ["research"]},
+    {"name": "investment-team", "role": "supporting-framework", "required_by": ["research"]},
+    {"name": "investment-memo-craft", "role": "supporting-framework", "required_by": ["research"]},
+    {"name": "daily-decision-review", "role": "supporting-framework", "required_by": ["decision-review"]},
+    {"name": "earnings-team", "role": "supporting-framework", "required_by": ["earnings"]},
+    {"name": "industry-funnel", "role": "supporting-framework", "required_by": ["industry"]},
+    {"name": "bottleneck-hunter", "role": "supporting-framework", "required_by": ["industry"]},
+    {"name": "deep-company-series", "role": "supporting-framework", "required_by": ["research"]},
+    {"name": "dyp-ask", "role": "supporting-framework", "required_by": ["research"]},
+    {"name": "private-company-research", "role": "supporting-framework", "required_by": ["research"]},
+    {"name": "wechat-article", "role": "supporting-framework", "required_by": ["publication"]},
+    {"name": "uzi", "role": "deep-analysis-engine", "required_by": ["research:deep"]}
+  ]
+}

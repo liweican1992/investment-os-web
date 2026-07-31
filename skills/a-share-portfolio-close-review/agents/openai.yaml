@@ -2,4 +2,3 @@ interface:
   display_name: "A股持仓收盘复盘"
   short_description: "基于冻结快照完成 A 股持仓、观察池与条件纪律复盘"
   default_prompt: "Use $a-share-portfolio-close-review to review an A-share close from a frozen workspace snapshot."
-

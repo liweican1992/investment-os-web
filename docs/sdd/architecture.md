@@ -118,6 +118,8 @@ analyses/<date>/<run-id>/
 ### 本地发行（DIST-01）
 
 - 仓库/大 Skill 包应包含应用源码、子 Skills、版本清单、安装/诊断脚本、示例工作区和文档；`Documents/InvestmentOS` 等真实工作区必须始终在包外。
+- `skills/manifest.json` 是内置投研 Skill 的安装白名单；`scripts/install-bundled-skills.py` 只安装清单中的目录，默认拒绝覆盖同名 Skill，只有显式 `--replace` 才能替换。Skill 包不得用软链接或绝对路径指向开发机的 `~/.codex`、`ai-berkshire` 或工作区。
+- 网页晨报以 `$investment-os-morning-brief` 为稳定正文与来源契约；其他 bundled Skills 是显式依赖，不依靠安装者机器中恰好存在的未版本化 Skill。安装器仅复制定义和运行资源，不复制任何 workspace、报告、缓存、`.env` 或 Codex 登录态。
 - 将工作区路径、端口、可选行情适配器等放入用户本机配置，不能硬编码开发者路径或机器状态。
 - 安装诊断只检查 Python、Codex CLI、登录可用性和可选依赖；不能上传配置或读取/复制用户持仓。
 - 同一 `AnalysisJob` 格式必须能从一台电脑安全导出、导入或在测试目录重放。

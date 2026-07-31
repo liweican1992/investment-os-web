@@ -41,7 +41,7 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 
 ## 分析运行
 
-网页任务先展示预检确认，再运行本机已登录的 `codex exec`。晨报固定先遵循 `$portfolio-intelligence-hub`：只冻结组合、成本、观察池和研究条件；由 Skill 自主联网获取行情、隔夜市场、逐项持仓新闻/公告、财报日历和观察池事件，显著异动按 `$news-pulse` 归因。外部来源、时间与核验状态必须写入该次任务的 `research-sources.md`，联网市场事实不可覆盖冻结的仓位、成本或观察池条件。A 股“收盘复盘”固定路由到已安装的 `$a-share-portfolio-close-review`：以本次 `context.json` 的持仓、观察池与行情为唯一事实，不读取旧报告覆盖快照，不自动写入外部决策台账。其他任务优先调用 `$portfolio-intelligence-hub` 和相关研究 Skills。没有 `codex` 命令时，任务会保留为待处理，不伪造结果。
+网页任务先展示预检确认，再运行本机已登录的 `codex exec`。晨报固定先遵循仓库内置的 `$investment-os-morning-brief`：只冻结组合、成本、观察池和研究条件；由 Skill 自主联网获取行情、隔夜市场、逐项持仓新闻/公告、财报日历和观察池事件，显著异动按 `$news-pulse` 归因。外部来源、时间与核验状态必须写入该次任务的 `research-sources.md`，联网市场事实不可覆盖冻结的仓位、成本或观察池条件。A 股“收盘复盘”固定路由到已安装的 `$a-share-portfolio-close-review`：以本次 `context.json` 的持仓、观察池与行情为唯一事实，不读取旧报告覆盖快照，不自动写入外部决策台账。其他任务优先调用 `$portfolio-intelligence-hub` 和相关研究 Skills。没有 `codex` 命令时，任务会保留为待处理，不伪造结果。
 
 ### 行情职责
 

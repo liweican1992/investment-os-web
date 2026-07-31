@@ -1,0 +1,4 @@
+interface:
+  display_name: "Investment OS 行动晨报"
+  short_description: "联网核验后生成持仓行动优先的开盘晨报"
+  default_prompt: "Use $investment-os-morning-brief to generate today's actionable portfolio morning brief."
