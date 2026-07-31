@@ -1,6 +1,6 @@
 # Investment OS Web
 
-当前版本：`0.6.14`
+当前版本：`0.6.15`
 
 本机优先的投资工作台。网页维护 A 股和美股的持仓/观察池；每一次手动分析都会冻结输入快照，再使用本机已登录的 Codex 调用现有投资研究 Skills。
 
@@ -57,7 +57,7 @@ InvestmentOS/
 ## 版本库范围
 
 - 程序与 Web Skill：本仓库根目录。
-- 内置投研 Skills 源码与安装清单：`skills/`（其中 `$investment-os-morning-brief` 是网页晨报的固定契约）。
+- 内置投研 Skills 源码与安装清单：`skills/`（其中 `$investment-os-morning-brief` 与 `$investment-os-intraday-analysis` 是网页晨报和盘中分析的固定契约）。
 - 交互评审记录：`docs/`。
 - 本机个人工作区 `Documents/InvestmentOS`、行情快照、分析报告与生成的 `dist/` 安装包不纳入 Git。
 
@@ -73,6 +73,7 @@ InvestmentOS/
 - 已归档、失败、待处理或已取消的分析任务可在“分析记录”详情中删除；删除会移除该任务目录，不影响当前组合、交易流水、市场数据或其他分析档案。
 - 晨报与单股研究会以 `workspace-write`、自动批准、命令联网和实时网页检索启动本机 Codex。晨报按内置 `$investment-os-morning-brief` 自主联网抓取市场行情、隔夜驱动、逐项持仓新闻/公告、财报日历和观察池事件；明显异动按 `$news-pulse` 追溯原因。所有联网资料及失败尝试都写入任务目录的 `research-sources.md`，且不会覆盖组合事实。A 股收盘复盘默认只使用冻结快照；用户可显式启用“联网补充复盘”，仅补充公告、新闻与行业背景。任务失败可查看原始事件流，并且可用同一冻结输入安全重试一次。
 - 晨报正文是开盘前行动简报：优先展示今天三项需要核验/避免的事项与仅有变化的持仓行动卡；全量行情、URL、失败请求和调查过程只保留在同一任务的 `research-sources.md` 与执行档案中。
+- 盘中分析适用于组合级异动核验：网页会先刷新并冻结所选市场的指数、真实持仓和观察池行情；`$investment-os-intraday-analysis` 再联网核验会改变纪律的异动、公告、新闻与行业驱动。报告只呈现盘中结论、例外、收盘前验证和明确不做项；不会修改交易、持仓、成本或观察条件。
 - 美股个股与指数的日涨跌幅统一由同一 Yahoo 日线响应中的相邻两个有效收盘价计算，不再将 `regularMarketPrice` 与可能跨交易日的 `regularMarketPreviousClose` 混用；行情源缺少相邻日线时会明确降级标注。
 - 美股行情在本机 OpenBB API 运行时优先通过其 `yfinance` provider 获取；OpenBB 或单项请求失败才降级直连 Yahoo Finance。快照会保留实际 provider、相邻日线涨跌基准和降级原因；A 股仍使用已验证的公开行情适配器。
 - “数据与工作区”页展示本机 OpenBB SDK/API 的就绪状态，并可启动或停止由本工作台创建的 `127.0.0.1:6900` API。为兼容当前本机 CFTC 插件的证书错误，网页启动时会禁用 API 生命周期钩子；日志保存在 `logs/openbb-api.log`。

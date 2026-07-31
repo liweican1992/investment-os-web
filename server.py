@@ -741,6 +741,11 @@ def execution_profile(analysis_type: str = "", network_supplement: bool = False)
                 "sandbox": "联网晨报：workspace-write + 自动批准 + 已启用命令联网与实时网页检索",
                 "source_policy": "只冻结真实持仓、成本、观察池与研究条件；市场行情、指数、新闻、公告与日历由晨报 Skill 联网获取，必须在归档来源清单中记录 URL、时间与核验状态。",
             })
+        elif analysis_type == "intraday":
+            profile.update({
+                "sandbox": "盘中异动分析：workspace-write + 自动批准 + 已启用命令联网与实时网页检索",
+                "source_policy": "网页先冻结当前持仓、观察池和行情快照；联网资料只用于核验异动、公告、新闻与行业驱动，必须留痕且不得覆盖冻结事实。",
+            })
         elif analysis_type == "research":
             profile.update({
                 "sandbox": "深度研究：workspace-write + 自动批准 + 已启用命令联网与实时网页检索",
@@ -884,7 +889,7 @@ def load_research_bundle(paths: dict[str, Path], bundle_id: str) -> dict[str, An
 
 def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "", research_bundle_id: str = "", network_supplement: bool = False) -> dict[str, Any]:
     """Describe exactly what the next analysis will freeze without writing anything."""
-    if market not in {"a-share", "us"} or analysis_type not in {"morning", "close-review", "research"}:
+    if market not in {"a-share", "us"} or analysis_type not in {"morning", "intraday", "close-review", "research"}:
         raise ValueError("任务类型或市场不支持")
     target = target.strip()
     mode_key = research_mode.strip() or "deep"
@@ -895,7 +900,7 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         raise ValueError(f"{mode['label']}仅支持 A 股")
     data = get_market_data(paths, market)
     research_bundle = load_research_bundle(paths, research_bundle_id) if analysis_type == "research" and research_bundle_id else None
-    refresh_before_freeze = market == "a-share" and analysis_type == "close-review"
+    refresh_before_freeze = analysis_type == "intraday" or (market == "a-share" and analysis_type == "close-review")
     warnings: list[str] = []
     errors: list[str] = []
     if analysis_type == "research" and not target:
@@ -1541,7 +1546,7 @@ def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], d
 
 
 def create_prompt(record: dict[str, Any], context_file: Path, research_sources_file: Path | None = None, result_file: Path | None = None) -> str:
-    labels = {"morning": "晨报", "close-review": "收盘复盘", "research": "单股深度研究"}
+    labels = {"morning": "晨报", "intraday": "盘中分析", "close-review": "收盘复盘", "research": "单股深度研究"}
     market_label = "A 股" if record["market"] == "a-share" else "美股"
     target = record.get("target") or "真实持仓与观察池"
     extra = record.get("notes") or "无额外说明。"
@@ -1609,6 +1614,30 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 完整 Markdown 正文必须在执行过程中写入 `{archive_file}`。最终聊天回复只提供一句交付摘要；该摘要会由 CLI 单独归档，绝不能覆盖完整报告。
 
 仅供个人研究，不构成投资建议。"""
+    if record["analysis_type"] == "intraday":
+        sources_file = research_sources_file or context_file.with_name("research-sources.md")
+        return f"""这是一次网页工作台的 {market_label} 组合级盘中异动分析，不是全量行情播报或交易指令。
+
+必须先读取并严格遵循 `$investment-os-intraday-analysis`；它定义了盘中组合扫描、联网核验、来源留痕和行动型正文契约。可按需要使用 `$news-pulse` 的事件归因方法与 `$portfolio-review` 的组合暴露视角，但不得把泛化市场评论当作盘中结论。
+
+本次冻结输入快照：{context_file}
+额外关注：{extra}
+
+网页模式硬性数据边界：
+1. `market_data.positions` 是本次真实持仓的代码、名称、数量和成本唯一事实；`market_data.watchlist` 是唯一观察池及研究条件事实；`market_data.last_quote_refresh` 是本次盘中指数和报价的唯一冻结事实。不得重新拉取、覆盖、修改或推算这些用户事实。
+2. 可联网核验会解释显著异动的公司/ETF 公告、监管披露、新闻和行业事件，但所有用于结论的资料必须写入 `{sources_file}`：用途/摘要、来源名称、URL、披露或访问时间、时区、主/次来源和核验状态。外部资料不能改写冻结的价格、持仓、成本或观察条件。
+3. 不执行交易、不修改持仓、观察池、交易流水或决策台账；只输出条件化研究结论。不得上传本机文件、完整持仓、账户或其他敏感信息。
+4. 对冻结行情中绝对涨跌达到 3% 的真实持仓，必须按 `$news-pulse` 核验公司/发行方、监管、行业和市场情绪四类可能原因；价格变化本身不是原因。ETF 必须研究跟踪指数、发行方资料和主要传导链路，不套用公司公告模板。
+5. 对观察池，只在接近已有触发/暂停条件、出现可核验事件或波动足以要求重审时列入；未获得可核验资料不能声称条件已触发或未触发。
+
+盘中正文协议：完整 Markdown 必须写入 `{archive_file}`，目标不超过约 1,000 个中文字符、最多两张紧凑表，固定顺序：
+1. `## 盘中结论`：最多两句，说明是否有事件改变原有纪律；没有则明确“未见改变纪律的可核验新信息”。
+2. `## 需要处理的异动`：最多三条/三行，只列显著异动、公告/新闻、临近条件或组合暴露变化；每项给出“现象｜已核验原因/缺口｜当前纪律｜收盘前验证”。
+3. `## 持仓与观察池例外`：仅列改变研究优先级的标的；其余合并为一句。不得重复数量、成本、市值或无关新闻。
+4. `## 今天明确不做`：最多两条，写明未核验前不追涨、不补仓、不因噪声改变计划等条件化约束；不提供交易指令。
+5. `## 数据提示`：一行说明冻结时间、行情来源及一个会影响结论的关键缺口，完整来源见 `research-sources.md`。
+
+不要将“事实／判断／待验证”机械拆成重复段落；来源清单、失败请求、完整快照和检索过程仅写入任务档案。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。报告末尾附“仅供个人研究，不构成投资建议”。"""
     if record["market"] == "a-share" and record["analysis_type"] == "close-review":
         network_instruction = f"""
 本次已明确启用“联网补充复盘”。在不改变任何冻结事实的前提下，可联网查询公告、新闻和行业背景；每一条用于判断的外部资料必须记录 URL、访问或披露时间、来源与核验状态，并写入 `{research_sources_file or context_file.with_name('research-sources.md')}`。只有该资料会改变某一持仓、观察池或下一交易日纪律时，才可写入正文；与本次组合无直接行动关联的宏观摘要不得凑数。报告另设“联网补充（非冻结事实）”小节，明确它们不能替换持仓、成本、价格、市值和指数。不得上传本机文件、完整持仓、账户或其他敏感信息。
@@ -1777,7 +1806,7 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
 def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: str, analysis_type: str, network_supplement: bool = False) -> list[str]:
     """Build the exact Codex invocation so network-enabled runs stay auditable."""
     command = [executable, "exec", "--json", "--skip-git-repo-check", "--cd", str(workspace)]
-    if analysis_type in {"morning", "research"} or (analysis_type == "close-review" and network_supplement):
+    if analysis_type in {"morning", "intraday", "research"} or (analysis_type == "close-review" and network_supplement):
         command.extend([
             "--sandbox", "workspace-write",
             "--config", 'approval_policy="never"',
@@ -1802,7 +1831,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     profile_path = run_dir / "stock-profile.json"
     record["status"] = "running"
     record["started_at"] = now()
-    record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
+    record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
     with WRITE_LOCK:
         write_json(record_path, record)
 
@@ -1854,7 +1883,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             raise RuntimeError((stderr or stdout or "Codex 未返回错误详情").strip()[-1600:])
         if not result_path.exists():
             raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
-        completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
+        completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         if record.get("profile_requested"):
             profile, profile_error = validate_stock_profile(read_json(profile_path, None), str(record.get("instrument_key", "")), str(record.get("id", "")))
             record["profile_status"] = "valid" if profile else "unavailable"
@@ -2371,10 +2400,10 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 research_bundle_id = str(body.get("research_bundle_id", ""))
                 refreshed = False
                 if body.get("refresh_quotes"):
-                    if market == "a-share" and analysis_type in {"close-review", "research"}:
+                    if market == "a-share" and analysis_type in {"intraday", "close-review", "research"}:
                         refresh_a_share_quotes(self.paths)
                         refreshed = True
-                    if market == "us" and analysis_type == "research":
+                    if market == "us" and analysis_type in {"intraday", "research"}:
                         refresh_us_market_indexes(self.paths)
                         refreshed = True
                 if body.get("prepare_research_data"):
@@ -2413,11 +2442,13 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
                 use_preflight_quotes = bool(body.get("use_preflight_quotes"))
-                if market == "a-share" and analysis_type == "close-review":
+                if analysis_type == "intraday" or (market == "a-share" and analysis_type == "close-review"):
                     if use_preflight_quotes:
                         quote_refresh = get_market_data(self.paths, market).get("last_quote_refresh")
-                    else:
+                    elif market == "a-share":
                         quote_refresh, _ = refresh_a_share_quotes(self.paths)
+                    else:
+                        quote_refresh, _ = refresh_us_market_indexes(self.paths)
                 run_id = uuid.uuid4().hex[:12]
                 run_dir = self.paths["analyses"] / today() / run_id
                 run_dir.mkdir(parents=True, exist_ok=False)

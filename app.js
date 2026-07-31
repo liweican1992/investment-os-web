@@ -6,7 +6,7 @@ if (window.location.protocol === "file:") {
 
 const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
-const analysisLabel = { morning: "晨报", "close-review": "收盘复盘", research: "单股深度研究" };
+const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究" };
 const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
 const executionStatusLabel = { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", timed_out: "已超时", blocked: "待处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
@@ -326,6 +326,7 @@ function refreshGlobalControl() {
 function updateAnalysisForm() {
   const type = $("#analysis-type").value;
   const isResearch = type === "research";
+  const isIntraday = type === "intraday";
   const isCloseReview = type === "close-review";
   document.querySelectorAll("[data-analysis-input]").forEach((node) => {
     node.hidden = node.dataset.analysisInput === "close-review-network" ? !isCloseReview : !isResearch;
@@ -351,8 +352,10 @@ function updateAnalysisForm() {
     ? `本次将优先调用 ${mode.skill}；填写目标与特别关注点后，系统会冻结该市场组合与观察池。`
     : type === "close-review"
       ? `确认后会刷新 A 股收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。${$("#close-review-network").checked ? " 已启用联网补充层，外部资料不会覆盖冻结事实。" : ""}`
+      : isIntraday
+        ? "确认后会刷新当前盘中行情并冻结真实持仓、观察池和指数快照；Codex 只核验会改变纪律的异动、公告、新闻与行业驱动。"
       : "晨报会冻结真实持仓、成本、观察池及研究条件；本机 Codex 将按晨报 Skill 自主联网获取行情、新闻、公告与财报日历，并归档来源。";
-  const label = isResearch ? "开始深度研究" : type === "close-review" ? "刷新行情并开始复盘" : "联网生成晨报";
+  const label = isResearch ? "开始深度研究" : type === "intraday" ? "刷新行情并开始盘中分析" : type === "close-review" ? "刷新行情并开始复盘" : "联网生成晨报";
   $("#analysis-form-note").innerHTML = `<span>◎</span> ${copy}`;
   $("#analysis-submit-label").textContent = label;
 }
@@ -544,7 +547,7 @@ function preflightFacts(preflight) {
 
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
-  const frozenNote = payload.analysis_type === "research" ? "组合、观察池和网页行情会冻结为不可覆盖的输入事实；本机 Codex 将联网补齐公司公开资料，并把外部来源与核验状态写入本次分析档案。" : payload.analysis_type === "morning" ? "本次只冻结真实持仓、成本、观察池和研究条件。Codex 会按晨报 Skill 自主联网抓取行情、指数、新闻、公告与财报日历，并将 URL、时间和核验状态归档；这些联网事实不会改写组合事实。" : payload.network_supplement ? "这份行情会作为不可覆盖的组合与收盘事实冻结。Codex 可联网补充公告、新闻和行业资料，并记录 URL 与时间；外部资料不会替换任何持仓、成本、价格、市值或指数。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
+  const frozenNote = payload.analysis_type === "research" ? "组合、观察池和网页行情会冻结为不可覆盖的输入事实；本机 Codex 将联网补齐公司公开资料，并把外部来源与核验状态写入本次分析档案。" : payload.analysis_type === "morning" ? "本次只冻结真实持仓、成本、观察池和研究条件。Codex 会按晨报 Skill 自主联网抓取行情、指数、新闻、公告与财报日历，并将 URL、时间和核验状态归档；这些联网事实不会改写组合事实。" : payload.analysis_type === "intraday" ? "这份刚刷新完成的盘中行情、真实持仓和观察池会冻结为不可覆盖的输入事实。Codex 只联网核验解释异动所需的公告、新闻和行业资料；外部资料不会替换任何价格、持仓、成本或观察条件。" : payload.network_supplement ? "这份行情会作为不可覆盖的组合与收盘事实冻结。Codex 可联网补充公告、新闻和行业资料，并记录 URL 与时间；外部资料不会替换任何持仓、成本、价格、市值或指数。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
   const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
   const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
   const refreshButton = !["research", "morning"].includes(payload.analysis_type) && !preflight.quotes_refreshed ? `<button id="refresh-preflight-quotes" class="outline-button">刷新最新行情</button>` : "";
@@ -573,8 +576,8 @@ async function startAnalysis(event) {
     const analysisType = $("#analysis-type").value;
     const isResearch = analysisType === "research";
     const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "", research_mode: isResearch ? $("#research-mode").value : "", network_supplement: analysisType === "close-review" && $("#close-review-network").checked };
-    const refreshQuotes = isResearch || (payload.market === "a-share" && analysisType === "close-review");
-    if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : "正在获取最新收盘行情…"; }
+    const refreshQuotes = isResearch || analysisType === "intraday" || (payload.market === "a-share" && analysisType === "close-review");
+    if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : analysisType === "intraday" ? "正在获取最新盘中行情…" : "正在获取最新收盘行情…"; }
     const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes }) });
     if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
     showPreflight(payload, preflight);
@@ -773,7 +776,7 @@ function renderInstrumentProfile() {
     const detail = item.status_detail || "未记录任务摘要；可打开归档查看详情。";
     return `<article class="instrument-analysis-row" data-analysis-history-type="${escapeHtml(item.analysis_type || "other")}" data-analysis-history-association="${escapeHtml(item.association || "unknown")}"><button data-open-instrument-analysis="${escapeHtml(item.id)}"><div class="analysis-history-row-top"><span class="association-badge ${escapeHtml(item.association || "unknown")}">${escapeHtml(item.association_label || "关联任务")}</span><span class="analysis-history-time">${escapeHtml(item.created_at || "—")}</span></div><b>${escapeHtml(analysisLabel[item.analysis_type] || item.analysis_type || "分析")}${mode ? ` · ${escapeHtml(mode)}` : ""}</b><span class="analysis-history-meta">${escapeHtml(statusLabel[item.status] || item.status || "—")}</span><small>${escapeHtml(detail)}</small></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</article>`;
   }).join("") : `<p class="empty-state compact">尚无关联分析任务。后续研究、晨报或复盘冻结该标的时会自动出现在这里。</p>`;
-  const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按冻结输入关联；“目标研究”是直接研究该标的，“结构化提及”来自报告索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">单股深度研究</option><option value="morning">晨报</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">结构化提及</option><option value="position">冻结持仓</option><option value="watchlist">冻结观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
+  const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按冻结输入关联；“目标研究”是直接研究该标的，“结构化提及”来自报告索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">单股深度研究</option><option value="morning">晨报</option><option value="intraday">盘中分析</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">结构化提及</option><option value="position">冻结持仓</option><option value="watchlist">冻结观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
   root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article></section>${analysisHistory}`;
   $("#back-to-portfolio")?.addEventListener("click", () => showView("portfolio"));
   $("#refresh-instrument-quote")?.addEventListener("click", () => void refreshInstrumentQuote());

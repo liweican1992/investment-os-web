@@ -39,6 +39,12 @@ Python 本地服务（server.py）
 
 `AnalysisJob`、`context.json`、`record.json`、`result.*`、`research-sources.md` 与未来的 `insights.json` 是跨部署形态的可移植契约。执行器只接收任务目录的显式输入并写回受限的任务输出；它不能直接读取其他工作区或未经选择的用户文件。
 
+### 盘中分析任务（IA-01）
+
+`analysis_type=intraday` 复用同一个 `AnalysisJob` 和队列契约。确认前，A 股使用既有公开行情适配器、美股使用 OpenBB 优先/Yahoo 降级适配器刷新本市场的指数、持仓与观察池；所得快照被写入当前 portfolio/watchlist 后立即冻结进任务 `context.json`。执行器可以联网取得解释异动的公开资料，但只能写入该任务的 `research-sources.md` 与 `result.md`，不得写入交易、持仓、成本或观察条件。
+
+未来云端执行器应在租户限定的任务目录内沿用这一顺序：刷新适配器 → 冻结输入 → 隔离运行 `$investment-os-intraday-analysis` → 归档允许输出。实时推送、自动盯盘和交易执行不属于 IA-01。
+
 ## 3. 数据域与不可变性
 
 | 数据域 | 位置 | 可变性 | 责任 |
