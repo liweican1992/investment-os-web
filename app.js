@@ -6,7 +6,7 @@ if (window.location.protocol === "file:") {
 
 const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
-const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "纪律草案" };
+const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "交易纪律" };
 const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
 const executionStatusLabel = { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", timed_out: "已超时", blocked: "待处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
@@ -795,17 +795,20 @@ function renderDisciplinePanel(data) {
   }
   if (!draft) {
     if (pending) {
-      const pendingLabel = pending.status === "running" ? "正在生成纪律草案" : "纪律草案正在排队";
-      return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT · ${escapeHtml(pending.status || "queued").toUpperCase()}</p><h2>${pendingLabel}</h2><p>${escapeHtml(pending.status_detail || "本机 Codex 正在依据冻结行情和公开资料生成候选纪律；完成后会显示在这里。")}</p><small>任务 ${escapeHtml(pending.id || "—")} · 生成期间不会修改当前纪律。</small></article></section>`;
+      const pendingLabel = pending.status === "running" ? "正在生成交易纪律" : "交易纪律正在排队";
+      return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD · ${escapeHtml(pending.status || "queued").toUpperCase()}</p><h2>${pendingLabel}</h2><p>${escapeHtml(pending.status_detail || "本机 Codex 正在依据冻结行情、你的偏好和必要公开资料生成五项行动卡；完成后会显示在这里。")}</p><small>任务 ${escapeHtml(pending.id || "—")} · 生成期间不会修改当前纪律。</small></article></section>`;
     }
-    return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT</p><h2>还没有纪律草案</h2><p>系统会刷新并冻结当前行情，再由本机 Codex 基于公开资料提出候选纪律；生成完成前不会修改当前规则。</p><button class="primary-button" id="start-discipline-draft">生成纪律草案 →</button></article></section>`;
+    return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD</p><h2>还没有交易纪律</h2><p>先选择持仓定位与加减仓态度，再由本机 Codex 生成一张五项行动卡。生成与审阅都不会修改当前规则。</p><button class="primary-button" id="start-discipline-draft">生成交易纪律 →</button></article></section>`;
   }
   const adopted = active && activeSource?.kind === "discipline-draft" && activeSource.analysis_id === draft.analysis_id;
   const rationale = (draft.rationale || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
   const validation = (draft.next_validation || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
   const gaps = (draft.data_gaps || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  const actionCard = Array.isArray(draft.action_card) && draft.action_card.length
+    ? `<div class="discipline-action-card">${draft.action_card.map((item) => `<article><b>${escapeHtml(item.label || item.key || "规则")}</b><p>${escapeHtml(item.rule || "")}</p></article>`).join("")}</div>`
+    : `<p class="discipline-plan proposed">${escapeHtml(draft.proposed_intraday_plan)}</p>`;
   const report = draft.has_archived_report ? `<a class="outline-button" href="/reports/${encodeURIComponent(draft.analysis_id)}" target="_blank" rel="noopener">查看草案报告 ↗</a>` : "";
-  return `<section class="discipline-panel">${current}<article class="discipline-draft-state ready"><div class="discipline-draft-head"><div><p class="kicker">MODEL DRAFT · ${adopted ? "ADOPTED" : "PENDING REVIEW"}</p><h2>${adopted ? "当前纪律已采用此草案" : "候选纪律，等待你确认"}</h2></div><span>${escapeHtml(draft.generated_at || "—")}</span></div><p class="discipline-plan proposed">${escapeHtml(draft.proposed_intraday_plan)}</p><div class="discipline-evidence"><div><b>生成依据</b><ul>${rationale}</ul></div><div><b>下一验证</b><ul>${validation}</ul></div>${gaps ? `<div><b>资料缺口</b><ul>${gaps}</ul></div>` : ""}</div><small>来源：${escapeHtml((draft.source_refs || []).join(" · "))}</small><div class="discipline-actions">${report}${adopted ? `<button class="outline-button" id="start-discipline-draft">生成新版草案</button>` : `<><button class="outline-button" id="start-discipline-draft">重新生成</button><button class="primary-button" id="apply-discipline-draft" data-discipline-draft="${escapeHtml(draft.analysis_id)}">采用这份草案</button></>`}</div></article></section>`;
+  return `<section class="discipline-panel">${current}<article class="discipline-draft-state ready"><div class="discipline-draft-head"><div><p class="kicker">ACTION CARD · ${adopted ? "ADOPTED" : "PENDING REVIEW"}</p><h2>${adopted ? "当前纪律已采用此行动卡" : "候选行动卡，等待你确认"}</h2></div><span>${escapeHtml(draft.generated_at || "—")}</span></div>${actionCard}<details class="discipline-evidence"><summary>查看生成依据、验证项与资料缺口</summary><div><b>生成依据</b><ul>${rationale}</ul></div><div><b>下一验证</b><ul>${validation}</ul></div>${gaps ? `<div><b>资料缺口</b><ul>${gaps}</ul></div>` : ""}<small>来源：${escapeHtml((draft.source_refs || []).join(" · "))}</small></details><div class="discipline-actions">${report}${adopted ? `<button class="outline-button" id="start-discipline-draft">生成新版行动卡</button>` : `<><button class="outline-button" id="start-discipline-draft">重新生成</button><button class="primary-button" id="apply-discipline-draft" data-discipline-draft="${escapeHtml(draft.analysis_id)}">采用这份纪律</button></>`}</div></article></section>`;
 }
 
 function renderInstrumentProfile() {
@@ -917,18 +920,27 @@ async function startInstrumentResearch() {
 async function startDisciplineDraft() {
   const instrument = state.instrument?.instrument;
   if (!instrument) return;
-  const confirmed = window.confirm(`确认使用本机 Codex 为 ${instrument.name}（${instrument.symbol}）生成候选盘中纪律吗？\n\n系统会刷新并冻结当前行情，联网核验公开资料后创建一份可追溯草案。生成过程不会修改当前持仓纪律、成本或交易流水。`);
-  if (!confirmed) return;
-  const button = $("#start-discipline-draft");
-  if (button) { button.disabled = true; button.textContent = "正在创建草案…"; }
+  openModal(`<div class="modal-head"><p class="kicker">TRADING DISCIPLINE</p><h2>生成交易纪律</h2><p>为 ${escapeHtml(instrument.name)}（${escapeHtml(instrument.symbol)}）选择你的偏好。系统会生成候选五项行动卡；只有你之后点击“采用”才会改写当前纪律。</p></div><form id="discipline-generator-form" class="modal-form"><label>持仓定位<select name="position_intent"><option value="长期核心">长期核心</option><option value="条件持有">条件持有</option><option value="波段或待确认">波段或待确认</option></select></label><label>加仓态度<select name="add_policy"><option value="只给观察条件">只给观察条件（推荐）</option><option value="条件满足时允许加仓">条件满足时允许加仓</option><option value="暂不加仓">暂不加仓</option></select></label><label>减仓态度<select name="reduce_policy"><option value="估值或仓位过重时复核">估值或仓位过重时复核</option><option value="仅基本面恶化时复核">仅基本面恶化时复核</option></select></label><label class="full">特别要求（可选）<textarea name="special_request" maxlength="500" placeholder="例如：我更看重安全边际；不要把单日波动当成加仓信号。"></textarea><small>会随本次任务冻结；最多 500 字。</small></label><p class="modal-footnote full">模型只生成持有、加仓、减仓、暂停、收盘验证五项行动规则。研究依据和来源保留在草案报告中。</p><div class="modal-actions"><button class="outline-button" type="button" data-modal-cancel>取消</button><button class="primary-button" type="submit">生成候选行动卡 →</button></div></form>`);
+  const form = $("#discipline-generator-form");
+  form?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(form).entries());
+    void createDisciplineDraft(instrument, values);
+  });
+}
+
+async function createDisciplineDraft(instrument, generatorPreferences) {
+  const submit = $("#discipline-generator-form button[type=submit]");
+  if (submit) { submit.disabled = true; submit.textContent = "正在创建…"; }
   try {
-    const result = await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
-    toast("纪律草案已创建；完成后回到此档案审阅并决定是否采用");
+    const result = await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts`, { method: "POST", body: JSON.stringify({ confirmed: true, generator_preferences: generatorPreferences, notes: generatorPreferences.special_request || "" }) });
+    closeModal();
+    toast("交易纪律任务已创建；完成后回到此档案审阅并决定是否采用");
     await loadAll();
     await openInstrument(instrument.market, instrument.symbol);
     if (result.record?.id) state.selectedAnalysis = result.record.id;
   } catch (error) {
-    if (button) { button.disabled = false; button.textContent = "生成纪律草案 →"; }
+    if (submit) { submit.disabled = false; submit.textContent = "生成候选行动卡 →"; }
     toast(error.message);
   }
 }

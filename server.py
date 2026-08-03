@@ -81,6 +81,18 @@ PROFILE_DIMENSIONS = (
 )
 
 DISCIPLINE_DRAFT_SCHEMA = "investment-os/discipline-draft-v1"
+DISCIPLINE_ACTIONS = (
+    ("hold", "持有"),
+    ("add", "加仓"),
+    ("reduce", "减仓"),
+    ("pause", "暂停"),
+    ("close_validation", "收盘验证"),
+)
+DISCIPLINE_PREFERENCE_OPTIONS = {
+    "position_intent": ("长期核心", "条件持有", "波段或待确认"),
+    "add_policy": ("条件满足时允许加仓", "暂不加仓", "只给观察条件"),
+    "reduce_policy": ("估值或仓位过重时复核", "仅基本面恶化时复核"),
+}
 
 
 def now() -> str:
@@ -732,6 +744,50 @@ def validate_stock_profile(document: Any, expected_key: str, expected_analysis_i
     }, ""
 
 
+def normalize_discipline_preferences(raw: Any) -> tuple[dict[str, str] | None, str]:
+    """Validate the small, explicit preference set frozen with a generator task."""
+    values = raw if isinstance(raw, dict) else {}
+    normalized: dict[str, str] = {}
+    for key, options in DISCIPLINE_PREFERENCE_OPTIONS.items():
+        value = str(values.get(key) or "").strip()
+        if value not in options:
+            return None, f"交易纪律生成偏好缺少或不支持：{key}"
+        normalized[key] = value
+    special_request = str(values.get("special_request") or "").strip()
+    if len(special_request) > 500:
+        return None, "特别要求不能超过 500 字"
+    normalized["special_request"] = special_request
+    return normalized, ""
+
+
+def normalize_discipline_action_card(raw: Any) -> tuple[list[dict[str, str]] | None, str]:
+    """Keep the adoptable rule short and operational rather than research prose."""
+    if raw is None:
+        return None, ""
+    if not isinstance(raw, list) or len(raw) != len(DISCIPLINE_ACTIONS):
+        return None, "行动卡必须包含持有、加仓、减仓、暂停、收盘验证五项"
+    expected = dict(DISCIPLINE_ACTIONS)
+    cards: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None, "行动卡格式不正确"
+        key = str(item.get("key") or "").strip()
+        rule = " ".join(str(item.get("rule") or "").split())
+        if key not in expected or key in seen or not 8 <= len(rule) <= 180:
+            return None, "行动卡规则缺失、重复或过长"
+        if any(marker in rule for marker in ("尚未采用", "候选纪律", "当前纪律")):
+            return None, "行动卡不得包含状态文案"
+        seen.add(key)
+        cards.append({"key": key, "label": expected[key], "rule": rule})
+    cards.sort(key=lambda item: [key for key, _ in DISCIPLINE_ACTIONS].index(item["key"]))
+    return cards, ""
+
+
+def format_discipline_action_card(action_card: list[dict[str, str]]) -> str:
+    return "\n".join(f"{item['label']}：{item['rule']}" for item in action_card)
+
+
 def validate_discipline_draft(document: Any, expected_key: str, expected_analysis_id: str) -> tuple[dict[str, Any] | None, str]:
     """Accept only a complete, task-bound candidate; never infer one from prose."""
     if not isinstance(document, dict):
@@ -740,7 +796,10 @@ def validate_discipline_draft(document: Any, expected_key: str, expected_analysi
         return None, "纪律草案 schema 不匹配"
     if document.get("instrument_key") != expected_key or document.get("analysis_id") != expected_analysis_id:
         return None, "纪律草案与本次标的或任务不匹配"
-    plan = re.sub(r"^\s*尚未采用的候选纪律\s*[：:]\s*", "", str(document.get("proposed_intraday_plan") or "").strip())
+    action_card, action_error = normalize_discipline_action_card(document.get("action_card"))
+    if action_error:
+        return None, action_error
+    plan = format_discipline_action_card(action_card) if action_card else re.sub(r"^\s*尚未采用的候选纪律\s*[：:]\s*", "", str(document.get("proposed_intraday_plan") or "").strip())
     if not plan or len(plan) > 1200:
         return None, "纪律草案缺少有效的候选纪律"
     generated_at = str(document.get("generated_at") or "").strip()
@@ -761,6 +820,7 @@ def validate_discipline_draft(document: Any, expected_key: str, expected_analysi
         "analysis_id": expected_analysis_id,
         "generated_at": generated_at,
         "proposed_intraday_plan": plan,
+        "action_card": action_card,
         "rationale": rationale,
         "next_validation": next_validation,
         "data_gaps": data_gaps,
@@ -1830,7 +1890,7 @@ def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], d
 
 
 def create_prompt(record: dict[str, Any], context_file: Path, research_sources_file: Path | None = None, result_file: Path | None = None) -> str:
-    labels = {"morning": "晨报", "intraday": "盘中分析", "close-review": "收盘复盘", "research": "单股深度研究", "discipline-draft": "持仓纪律草案"}
+    labels = {"morning": "晨报", "intraday": "盘中分析", "close-review": "收盘复盘", "research": "单股深度研究", "discipline-draft": "交易纪律生成器"}
     market_label = "A 股" if record["market"] == "a-share" else "美股"
     target = record.get("target") or "真实持仓与观察池"
     extra = record.get("notes") or "无额外说明。"
@@ -1863,26 +1923,27 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
     if record["analysis_type"] == "discipline-draft":
         sources_file = research_sources_file or context_file.with_name("research-sources.md")
         draft_file = context_file.with_name("discipline-draft.json")
-        return f"""这是一次网页工作台的持仓纪律草案任务，不是交易指令，也不是对现有纪律的自动修改。
-
-必须先读取并严格遵循 `$investment-checklist`，并按需使用 `$investment-research` 核验公司、估值、风险与待验证项。不得以通用行情评论代替这两个 Skill 的核验框架。
+        preferences = record.get("generator_preferences") or {}
+        return f"""这是一次网页工作台的“交易纪律生成器”任务，不是完整公司研究、交易指令，也不是对现有纪律的自动修改。
 
 本次冻结输入快照：{context_file}
 目标真实持仓：{target}
+用户已确认的生成偏好（不可自行改写）：{json.dumps(preferences, ensure_ascii=False)}
 额外关注：{extra}
+
+先读取快照中的 `discipline_generator`、目标持仓、当前已确认纪律和可用的结构化研究摘要。只做足以支持行动阈值的必要公开资料核验；不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
 
 硬性数据边界：
 1. `market_data.positions` 中此标的的数量、成本、现价及已有 `intraday_plan` 是唯一用户事实；不得修改、覆盖或将任何候选内容写回 portfolio、交易流水、观察池或决策台账。
-2. 可联网查询公司/基金公开披露、IR、交易所、监管、财报、估值和行业资料，只用于提出候选纪律。每条用到的资料都必须写入 `{sources_file}`，包含用途、摘要、来源 URL、披露或访问时间、主/次来源与核验状态。
-3. 不读取旧报告或旧对话来假装它们是用户已确认规则；若历史报告与当前快照冲突，只能写入资料缺口，不得自行选择一个价格线。
-4. 价格区间、持有/减仓/暂停条件只能是带证据、可验证的候选；不能输出无条件买卖命令，也不执行交易。
+2. 可联网核验会改变本次五项规则的公司披露、关键事件或价格事实。每条实际使用的资料都必须写入 `{sources_file}`，包含用途、摘要、来源 URL、披露或访问时间、主/次来源与核验状态。
+3. 不读取旧报告或旧对话来假装它们是用户已确认规则。历史结构化摘要仅可作为快照明确提供的参考；若资料不足，规则必须收敛为“观察／暂停／收盘验证”，不能编造具体价格线。
+4. 每一项规则必须条件化、可读且不构成无条件买卖指令；模型不能自动采用或执行交易。
 
-完整 Markdown 报告必须写入 `{archive_file}`，按以下顺序简明解释：
-1. `## 候选纪律`：给出一段可直接审阅的候选文本，并明确“尚未采用”。
-2. `## 依据与反证`：最多五条，只保留会改变纪律的证据与主要反证。
-3. `## 下一验证`：最多三条、可核验。
-4. `## 数据缺口`：明确不可核验的信息及其影响。
-5. `## 采用提示`：说明采用后才会成为盘中分析读取的当前纪律。
+完整 Markdown 报告必须写入 `{archive_file}`，但保持轻量：
+1. `## 五项行动卡`：仅展示持有、加仓、减仓、暂停、收盘验证五行规则。
+2. `## 生成依据`：最多三条，只保留会改变这些规则的事实或反证。
+3. `## 数据缺口与下一步`：最多三条；说明无法确认时如何收敛。
+4. `## 采用提示`：明确用户点击采用后才成为盘中分析读取的当前纪律。
 
 完成报告后，还必须写入 `{draft_file}`，只写一个有效 JSON 对象，不能包在 Markdown 代码块中：
 {{
@@ -1890,13 +1951,20 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
   "instrument_key": "{record.get('instrument_key', '')}",
   "analysis_id": "{record.get('id', '')}",
   "generated_at": "含时区的生成完成时间",
-  "proposed_intraday_plan": "一段不超过 1200 字、可供用户采用的条件化盘中纪律；只写纪律正文，不得包含‘尚未采用’、‘候选纪律’、‘当前纪律’等状态前缀；明确不做什么及收盘前验证什么",
-  "rationale": ["可核验依据，最多五条"],
-  "next_validation": ["下一验证条件，最多五条"],
-  "data_gaps": ["资料缺口，最多五条，可为空"],
+  "action_card": [
+    {{"key":"hold","rule":"8–180 字的持有条件"}},
+    {{"key":"add","rule":"8–180 字的加仓条件或明确暂不加仓"}},
+    {{"key":"reduce","rule":"8–180 字的减仓复核条件"}},
+    {{"key":"pause","rule":"8–180 字的暂停条件"}},
+    {{"key":"close_validation","rule":"8–180 字的收盘验证条件"}}
+  ],
+  "proposed_intraday_plan": "可重复五项行动卡，但最终采用文本以 action_card 为准",
+  "rationale": ["可核验依据，最多三条"],
+  "next_validation": ["下一验证条件，最多三条"],
+  "data_gaps": ["资料缺口，最多三条，可为空"],
   "source_refs": ["URL 或明确来源名称，至少一条"]
 }}
-若缺少依据、验证项或来源，宁可不写 JSON；完整报告仍必须照常写入。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。
+`action_card` 必须恰好五项且按上述 key；只写行动规则，不得出现“尚未采用”“候选纪律”“当前纪律”、长篇依据或指标堆砌。若缺少依据、验证项或来源，宁可不写 JSON；完整报告仍必须照常写入。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。
 
 仅供个人研究，不构成投资建议。"""
     if record["analysis_type"] == "morning":
@@ -2157,7 +2225,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     profile_path = run_dir / "stock-profile.json"
     record["status"] = "running"
     record["started_at"] = now()
-    record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据冻结持仓与公开资料生成候选纪律；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
+    record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据冻结持仓、生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
     with WRITE_LOCK:
         write_json(record_path, record)
 
@@ -2209,7 +2277,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             raise RuntimeError((stderr or stdout or "Codex 未返回错误详情").strip()[-1600:])
         if not result_path.exists():
             raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
-        completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "候选纪律已归档；请在标的档案审阅并手动采用。" if record["analysis_type"] == "discipline-draft" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
+        completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "候选行动卡已归档；请在标的档案审阅并手动采用。" if record["analysis_type"] == "discipline-draft" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         if record.get("profile_requested"):
             profile, profile_error = validate_stock_profile(read_json(profile_path, None), str(record.get("instrument_key", "")), str(record.get("id", "")))
             record["profile_status"] = "valid" if profile else "unavailable"
@@ -2550,6 +2618,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("标的市场或代码不正确")
                 if body.get("confirmed") is not True:
                     raise ValueError("请先确认后再创建纪律草案任务")
+                preferences, preference_error = normalize_discipline_preferences(body.get("generator_preferences"))
+                if not preferences:
+                    raise ValueError(preference_error)
                 detail = instrument_detail(self.paths, market, symbol)
                 instrument = detail["instrument"]
                 if not detail.get("position"):
@@ -2573,15 +2644,27 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 target = f"{symbol} / {instrument['name']}"
                 record = {
                     "id": run_id, "market": market, "analysis_type": "discipline-draft", "research_mode": "",
-                    "research_mode_label": "纪律草案", "research_bundle_id": "", "target": target,
+                    "research_mode_label": "交易纪律生成器", "research_bundle_id": "", "target": target,
                     "notes": str(body.get("notes", "")).strip(), "instrument_key": instrument["key"],
+                    "generator_preferences": preferences,
                     "discipline_draft_requested": True, "created_at": now(), "queued_at": now(), "status": "queued",
-                    "status_detail": f"持仓纪律草案已创建，正在等待可用的本机 Codex worker（默认并发 {ANALYSIS_WORKER_COUNT or analysis_worker_count()}；当前前方约 {queue_position()} 项）。",
+                    "status_detail": f"交易纪律生成任务已创建，正在等待可用的本机 Codex worker（默认并发 {ANALYSIS_WORKER_COUNT or analysis_worker_count()}；当前前方约 {queue_position()} 项）。",
                     "execution_profile": execution_profile("discipline-draft"),
                 }
+                profile = detail.get("profile") or {}
+                profile_reference = {
+                    "analysis_id": profile.get("analysis_id"), "as_of": profile.get("as_of"),
+                    "summary": profile.get("summary"), "key_risks": profile.get("key_risks", []),
+                    "next_validation": profile.get("next_validation", []),
+                } if profile else None
                 context = {
                     "schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record,
                     "market_data": get_market_data(self.paths, market), "research_data": None,
+                    "discipline_generator": {
+                        "preferences": preferences,
+                        "current_plan": detail.get("discipline", {}).get("active_plan", ""),
+                        "profile_reference": profile_reference,
+                    },
                     "context_manifest": [{"id": instrument["key"], "kind": "instrument", "required": True, "selected_by": "discipline-draft"}],
                 }
                 with WRITE_LOCK:

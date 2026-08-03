@@ -94,14 +94,56 @@ class DisciplineDraftTests(unittest.TestCase):
         prompt = server.create_prompt({
             "id": "draft-001", "market": "a-share", "analysis_type": "discipline-draft",
             "target": "601939 / 建设银行", "instrument_key": "a-share:601939", "notes": "",
+            "generator_preferences": {
+                "position_intent": "长期核心", "add_policy": "只给观察条件",
+                "reduce_policy": "估值或仓位过重时复核", "special_request": "",
+            },
         }, run_dir / "context.json")
         command = server.codex_command("codex", self.paths["root"], run_dir / "summary.md", prompt, "discipline-draft")
 
-        self.assertIn("$investment-checklist", prompt)
+        self.assertIn("交易纪律生成器", prompt)
+        self.assertIn("action_card", prompt)
+        self.assertIn("不要调用或复写 `$investment-research`", prompt)
         self.assertIn("discipline-draft.json", prompt)
         self.assertIn("不得修改、覆盖或将任何候选内容写回 portfolio", prompt)
         self.assertIn("workspace-write", command)
         self.assertIn('web_search="live"', command)
+
+    def test_action_card_is_normalized_into_an_adoptable_five_line_plan(self):
+        document = {
+            "schema": server.DISCIPLINE_DRAFT_SCHEMA,
+            "instrument_key": "a-share:601939", "analysis_id": "draft-card",
+            "generated_at": "2026-08-03 12:05:00 CST",
+            "proposed_intraday_plan": "模型冗余文本不应被采用",
+            "action_card": [
+                {"key": "reduce", "rule": "仅在估值或仓位显著偏离目标时，于收盘后复核减仓。"},
+                {"key": "hold", "rule": "持有现有仓位；盘中单日波动不单独改变数量。"},
+                {"key": "pause", "rule": "未完成基本面或价格确认前，暂停新增操作。"},
+                {"key": "close_validation", "rule": "收盘前核验价格是否回到关键区间及是否有可核验新公告。"},
+                {"key": "add", "rule": "只记录满足安全边际和收盘确认后的加仓观察条件。"},
+            ],
+            "rationale": ["已核验公开披露"], "next_validation": ["核验下一次业绩披露"],
+            "data_gaps": [], "source_refs": ["https://example.com/source"],
+        }
+
+        draft, error = server.validate_discipline_draft(document, "a-share:601939", "draft-card")
+
+        self.assertEqual(error, "")
+        self.assertEqual([item["key"] for item in draft["action_card"]], ["hold", "add", "reduce", "pause", "close_validation"])
+        self.assertTrue(draft["proposed_intraday_plan"].startswith("持有："))
+        self.assertNotIn("模型冗余文本", draft["proposed_intraday_plan"])
+
+    def test_generator_preferences_require_explicit_supported_choices(self):
+        preferences, error = server.normalize_discipline_preferences({
+            "position_intent": "长期核心", "add_policy": "只给观察条件",
+            "reduce_policy": "估值或仓位过重时复核", "special_request": "优先安全边际",
+        })
+
+        self.assertEqual(error, "")
+        self.assertEqual(preferences["special_request"], "优先安全边际")
+        invalid, invalid_error = server.normalize_discipline_preferences({"position_intent": "随便"})
+        self.assertIsNone(invalid)
+        self.assertIn("position_intent", invalid_error)
 
     def test_manual_version_append_keeps_existing_draft_history(self):
         position = {"intraday_plan": "旧纪律"}
