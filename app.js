@@ -175,7 +175,8 @@ function positionRow(item, index) {
   const columns = [["symbol", "代码"], ["name", "名称"], ["quantity", "数量"], ["cost", "成本"], ["close", "最新价"], ["market_value", "市值"]];
   const moneyFields = new Set(["cost", "close", "market_value"]);
   const currency = state.market === "us" ? "$" : "¥";
-  return `<tr data-index="${index}">${columns.map(([key, label]) => moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>` : `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr>`;
+  const planState = item.intraday_plan ? "已设置" : "未设置";
+  return `<tr data-index="${index}">${columns.map(([key, label]) => moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>` : `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr><tr class="position-plan-row"><td colspan="7"><details><summary>盘中纪律 / 收盘前验证 <span class="position-plan-state ${item.intraday_plan ? "configured" : "missing"}">${planState}</span></summary><label><textarea aria-label="盘中纪律 / 收盘前验证" data-position-plan-index="${index}" placeholder="例如：跌至研究区只观察；收回某价位并确认量能后再复核">${escapeHtml(item.intraday_plan || "")}</textarea><small>这是你维护的决策条件，会随每次盘中分析冻结；系统不会从历史报告猜测或覆盖它。</small></label></details></td></tr>`;
 }
 
 function watchCard(item, index) {
@@ -236,11 +237,11 @@ function renderMarketEditor() {
     const symbol = String(button.dataset.openInstrument || "").trim();
     if (symbol) void openInstrument(state.market, symbol);
   }));
-  document.querySelectorAll("#position-editor [data-field], #watch-editor [data-watch-field]").forEach((field) => field.addEventListener("change", () => { void saveMarket({ silent: true, refresh: false }); }));
+  document.querySelectorAll("#position-editor [data-field], #position-editor [data-position-plan-index], #watch-editor [data-watch-field]").forEach((field) => field.addEventListener("change", () => { void saveMarket({ silent: true, refresh: false }); }));
 }
 
 function collectMarketEditor() {
-  const positions = [...document.querySelectorAll("#position-editor tr[data-index]")].map((row) => Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, input.value.trim()]))).filter((item) => item.symbol || item.name);
+  const positions = [...document.querySelectorAll("#position-editor tr[data-index]")].map((row, index) => ({ ...Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, input.value.trim()])), intraday_plan: document.querySelector(`[data-position-plan-index="${index}"]`)?.value.trim() || "" })).filter((item) => item.symbol || item.name);
   const watchlist = [...document.querySelectorAll(".watch-card[data-watch-index]")].map((card, index) => ({ ...(state.marketData?.watchlist?.[index] || {}), ...Object.fromEntries([...card.querySelectorAll("[data-watch-field]")].map((input) => [input.dataset.watchField, input.value.trim()]) ) })).filter((item) => item.symbol || item.name);
   return { positions, watchlist };
 }

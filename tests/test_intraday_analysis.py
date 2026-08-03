@@ -40,8 +40,59 @@ class IntradayAnalysisTests(unittest.TestCase):
 
         self.assertIn("$investment-os-intraday-analysis", prompt)
         self.assertIn("research-sources.md", prompt)
+        self.assertIn("intraday_action_context", prompt)
+        self.assertIn("全部真实持仓", prompt)
         self.assertIn("workspace-write", command)
         self.assertIn('web_search="live"', command)
+
+    def test_a_share_quote_normalizes_intraday_range_and_volume(self):
+        quote = server.sina_quote_from_fields(
+            ["建设银行", "10.50", "10.00", "10.32", "10.60", "10.26", "", "", "123456", "789012", *( [""] * 20 ), "2026-08-03", "11:06:00"],
+        )
+
+        self.assertEqual(quote["open"], 10.50)
+        self.assertEqual(quote["high"], 10.60)
+        self.assertEqual(quote["low"], 10.26)
+        self.assertEqual(quote["volume"], 123456)
+        self.assertEqual(quote["turnover"], 789012)
+        self.assertEqual(quote["change_pct"], 3.2)
+
+    def test_a_share_quote_keeps_price_when_optional_intraday_fields_are_missing(self):
+        quote = server.sina_quote_from_fields(
+            ["建设银行", "10.50", "10.00", "10.32", "10.60", "10.26", "", "", "", "", *( [""] * 20 ), "2026-08-03", "11:06:00"],
+        )
+
+        self.assertEqual(quote["close"], 10.32)
+        self.assertIsNone(quote["volume"])
+        self.assertIsNone(quote["turnover"])
+
+    def test_intraday_action_context_keeps_rules_separate_from_frozen_price_facts(self):
+        data = {
+            "positions": [
+                {"symbol": "601939", "name": "建设银行", "quantity": 100, "cost": 9.5, "intraday_plan": "10.20–10.35 仅观察；收回 10.50 再验证"},
+                {"symbol": "512760", "name": "芯片ETF", "quantity": 200, "cost": 0},
+            ],
+            "watchlist": [{"symbol": "600660", "name": "福耀玻璃", "entry_condition": "49–52", "pause_condition": "中报前不动"}],
+            "last_quote_refresh": {
+                "fetched_at": "2026-08-03 11:06:00 CST",
+                "provider": "sina",
+                "indexes": {"科创50": {"close": 1584.2, "change_pct": -3.72}},
+                "quotes": {
+                    "601939": {"close": 10.32, "previous_close": 10.85, "change_pct": -4.88, "low": 10.26},
+                    "512760": {"close": 1.016, "previous_close": 1.074, "change_pct": -5.4, "low": 1.006},
+                },
+            },
+        }
+
+        action = server.intraday_action_context(data)
+
+        self.assertEqual(action["portfolio"]["market_value"], 1235.2)
+        self.assertEqual(action["portfolio"]["previous_close_value"], 1299.8)
+        self.assertEqual(action["portfolio"]["day_change_value"], -64.6)
+        self.assertEqual(action["positions"][0]["intraday_plan"], "10.20–10.35 仅观察；收回 10.50 再验证")
+        self.assertEqual(action["positions"][0]["low"], 10.26)
+        self.assertEqual(action["positions"][1]["intraday_plan"], "")
+        self.assertEqual(action["watchlist"][0]["entry_condition"], "49–52")
 
 
 if __name__ == "__main__":

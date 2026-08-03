@@ -1,6 +1,6 @@
 {
   "schema": "investment-os/bundled-skills-v1",
-  "bundle_version": "0.6.15",
+  "bundle_version": "0.6.17",
   "description": "Portable investment Skill sources used by Investment OS Web. No workspace, reports, credentials, caches, or Codex login state are included.",
   "install_policy": {
     "default_overwrite": false,

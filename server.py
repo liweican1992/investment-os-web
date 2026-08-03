@@ -1188,6 +1188,119 @@ def sina_request(symbols: list[str]) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
+def sina_quote_from_fields(fields: list[str]) -> dict[str, Any]:
+    """Normalize the stable intraday fields returned by Sina's A-share feed."""
+    if len(fields) < 32:
+        raise ValueError("行情字段不完整")
+    try:
+        open_price, previous_close, close, high, low = (float(fields[index]) for index in (1, 2, 3, 4, 5))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("行情字段无效") from exc
+    if close <= 0:
+        raise ValueError("无有效价格")
+
+    def optional_number(index: int) -> float | None:
+        try:
+            return float(fields[index])
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "name": fields[0],
+        "open": open_price,
+        "high": high,
+        "low": low,
+        "volume": optional_number(8),
+        "turnover": optional_number(9),
+        "close": close,
+        "previous_close": previous_close,
+        "change_pct": round((close / previous_close - 1) * 100, 2) if previous_close else None,
+        "date": fields[30],
+        "time": fields[31],
+        "provider": "sina",
+    }
+
+
+def intraday_action_context(data: dict[str, Any]) -> dict[str, Any]:
+    """Derive a read-only action brief from the task's frozen user facts."""
+    refresh = data.get("last_quote_refresh") or {}
+    quotes = refresh.get("quotes") or {}
+    positions: list[dict[str, Any]] = []
+    current_total = 0.0
+    previous_total = 0.0
+    previous_complete = True
+    for item in data.get("positions") or []:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("symbol", ""))
+        quote = quotes.get(symbol) if isinstance(quotes, dict) else {}
+        quote = quote if isinstance(quote, dict) else {}
+        quantity = value_number(item.get("quantity"))
+        close = value_number(quote.get("close")) or value_number(item.get("close"))
+        previous_close = value_number(quote.get("previous_close"))
+        market_value = round(quantity * close, 2) if quantity and close else None
+        previous_value = round(quantity * previous_close, 2) if quantity and previous_close else None
+        if market_value is not None:
+            current_total += market_value
+        if previous_value is not None:
+            previous_total += previous_value
+        elif quantity:
+            previous_complete = False
+        positions.append({
+            "symbol": symbol,
+            "name": str(item.get("name") or quote.get("name") or symbol),
+            "quantity": quantity,
+            "cost": item.get("cost"),
+            "intraday_plan": str(item.get("intraday_plan") or "").strip(),
+            "close": close or None,
+            "previous_close": previous_close or None,
+            "change_pct": quote.get("change_pct"),
+            "open": quote.get("open"),
+            "high": quote.get("high"),
+            "low": quote.get("low"),
+            "volume": quote.get("volume"),
+            "turnover": quote.get("turnover"),
+            "market_value": market_value,
+            "previous_close_value": previous_value,
+            "day_change_value": round(market_value - previous_value, 2) if market_value is not None and previous_value is not None else None,
+        })
+    portfolio = {
+        "market_value": round(current_total, 2),
+        "previous_close_value": round(previous_total, 2) if previous_complete else None,
+        "day_change_value": round(current_total - previous_total, 2) if previous_complete else None,
+        "day_change_pct": round((current_total / previous_total - 1) * 100, 2) if previous_complete and previous_total else None,
+        "currency": "USD" if data.get("market") == "us" else "CNY",
+    }
+    watchlist = []
+    for item in data.get("watchlist") or []:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("symbol", ""))
+        quote = quotes.get(symbol) if isinstance(quotes, dict) else {}
+        quote = quote if isinstance(quote, dict) else {}
+        watchlist.append({
+            "symbol": symbol,
+            "name": str(item.get("name") or quote.get("name") or symbol),
+            "close": quote.get("close", item.get("close")),
+            "change_pct": quote.get("change_pct", item.get("change_pct")),
+            "high": quote.get("high"),
+            "low": quote.get("low"),
+            "thesis": str(item.get("thesis") or "").strip(),
+            "entry_condition": str(item.get("entry_condition") or "").strip(),
+            "pause_condition": str(item.get("pause_condition") or "").strip(),
+            "status": str(item.get("status") or "").strip(),
+        })
+    return {
+        "frozen_at": refresh.get("fetched_at"),
+        "provider": refresh.get("provider"),
+        "indexes": refresh.get("indexes") or {},
+        "portfolio": portfolio,
+        "positions": positions,
+        "watchlist": watchlist,
+        "boundary": "Derived only from this task's frozen positions, watchlist and market snapshot; intraday_plan is user-maintained policy, not a model inference.",
+    }
+
+
 def search_a_share_instruments(query: str) -> list[dict[str, str]]:
     """Search A-share codes and names through Eastmoney's public suggestion API.
 
@@ -1286,22 +1399,11 @@ def fetch_a_share_market(symbols: list[str]) -> dict[str, Any]:
                 errors.append(f"{symbol}: 无行情返回")
                 continue
             fields = match.group(1).split(",")
-            if len(fields) < 32:
-                errors.append(f"{symbol}: 行情字段不完整")
-                continue
             try:
-                price, previous_close = float(fields[3]), float(fields[2])
-            except ValueError:
-                errors.append(f"{symbol}: 价格字段无效")
+                quote_map[symbol] = sina_quote_from_fields(fields)
+            except ValueError as exc:
+                errors.append(f"{symbol}: {exc}")
                 continue
-            if price <= 0:
-                errors.append(f"{symbol}: 无有效价格")
-                continue
-            quote_map[symbol] = {
-                "name": fields[0], "close": price, "previous_close": previous_close,
-                "change_pct": round((price / previous_close - 1) * 100, 2) if previous_close else None,
-                "date": fields[30], "time": fields[31], "provider": "sina",
-            }
     except Exception as exc:  # noqa: BLE001
         errors.append(f"个股行情请求失败：{exc}")
 
@@ -1685,12 +1787,15 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 4. 对冻结行情中绝对涨跌达到 3% 的真实持仓，必须按 `$news-pulse` 核验公司/发行方、监管、行业和市场情绪四类可能原因；价格变化本身不是原因。ETF 必须研究跟踪指数、发行方资料和主要传导链路，不套用公司公告模板。
 5. 对观察池，只在接近已有触发/暂停条件、出现可核验事件或波动足以要求重审时列入；未获得可核验资料不能声称条件已触发或未触发。
 
-盘中正文协议：完整 Markdown 必须写入 `{archive_file}`，目标不超过约 1,000 个中文字符、最多两张紧凑表，固定顺序：
-1. `## 盘中结论`：最多两句，说明是否有事件改变原有纪律；没有则明确“未见改变纪律的可核验新信息”。
-2. `## 需要处理的异动`：最多三条/三行，只列显著异动、公告/新闻、临近条件或组合暴露变化；每项给出“现象｜已核验原因/缺口｜当前纪律｜收盘前验证”。
-3. `## 持仓与观察池例外`：仅列改变研究优先级的标的；其余合并为一句。不得重复数量、成本、市值或无关新闻。
-4. `## 今天明确不做`：最多两条，写明未核验前不追涨、不补仓、不因噪声改变计划等条件化约束；不提供交易指令。
-5. `## 数据提示`：一行说明冻结时间、行情来源及一个会影响结论的关键缺口，完整来源见 `research-sources.md`。
+盘中正文协议：必须先读取 `market_data.intraday_action_context`。它只由本次冻结的持仓、观察池、行情快照派生；其中 `intraday_plan` 是用户维护的条件，不能读取旧报告、旧对话或模型记忆补造。
+
+完整 Markdown 必须写入 `{archive_file}`，目标约 1,200–1,800 个中文字符、最多两张紧凑表，固定顺序：
+1. `## 盘中结论`：最多两句，说明市场结构、是否有事件改变原有纪律；没有则明确“未见改变纪律的可核验新信息”。
+2. `## 市场与组合`：一至两句，只列影响真实组合的指数/风格分化、冻结组合日内估值与变动；相邻昨收不完整时明确不能计算。
+3. `## 全部持仓行动卡`：一张表覆盖全部真实持仓，列为“标的｜盘中快照｜当前纪律｜收盘前验证”。只引用冻结现价、涨跌和存在的高低价/量能。当前纪律优先引用 `intraday_plan`；为空必须写“未配置持仓纪律，不从价格反推动作”。不得漏项。
+4. `## 观察池例外`：最多三项，只列接近已写条件、可核验事件或需要重审的标的；其余合并一句。结构化条件为空时明确“未配置条件”，不能把研究假设自动翻译成交易动作。
+5. `## 今天明确不做`：最多两条，写明未核验前不追涨、不补仓、不因噪声改变计划等条件化约束；不提供交易指令。
+6. `## 数据提示`：一行说明冻结时间、行情来源及一个会影响结论的关键缺口，完整来源见 `research-sources.md`。
 
 不要将“事实／判断／待验证”机械拆成重复段落；来源清单、失败请求、完整快照和检索过程仅写入任务档案。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。报告末尾附“仅供个人研究，不构成投资建议”。"""
     if record["market"] == "a-share" and record["analysis_type"] == "close-review":
@@ -2526,11 +2631,14 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "status_detail": f"输入快照已冻结，正在等待可用的本机 Codex worker（默认并发 {ANALYSIS_WORKER_COUNT or analysis_worker_count()}；当前前方约 {queue_position()} 项）。",
                 }
                 current_market_data = get_market_data(self.paths, market)
+                frozen_market_data = morning_portfolio_context(current_market_data) if analysis_type == "morning" else current_market_data
+                if analysis_type == "intraday":
+                    frozen_market_data = {**current_market_data, "intraday_action_context": intraday_action_context(current_market_data)}
                 context = {
                     "schema": "investment-os/analysis-context-v1",
                     "frozen_at": now(),
                     "request": record,
-                    "market_data": morning_portfolio_context(current_market_data) if analysis_type == "morning" else current_market_data,
+                    "market_data": frozen_market_data,
                     "research_data": preflight["research_data"],
                 }
                 with WRITE_LOCK:

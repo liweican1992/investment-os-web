@@ -41,7 +41,9 @@ Python 本地服务（server.py）
 
 ### 盘中分析任务（IA-01）
 
-`analysis_type=intraday` 复用同一个 `AnalysisJob` 和队列契约。确认前，A 股使用既有公开行情适配器、美股使用 OpenBB 优先/Yahoo 降级适配器刷新本市场的指数、持仓与观察池；所得快照被写入当前 portfolio/watchlist 后立即冻结进任务 `context.json`。执行器可以联网取得解释异动的公开资料，但只能写入该任务的 `research-sources.md` 与 `result.md`，不得写入交易、持仓、成本或观察条件。
+`analysis_type=intraday` 复用同一个 `AnalysisJob` 和队列契约。确认前，A 股使用既有公开行情适配器、美股使用 OpenBB 优先/Yahoo 降级适配器刷新本市场的指数、持仓与观察池；所得快照被写入当前 portfolio/watchlist 后立即冻结进任务 `context.json`。A 股快照可保留适配器提供的开盘、日内高低、成交量和成交额。`intraday_action_context` 仅由同次冻结的持仓、观察池和行情派生出组合日内变动、全持仓行动卡输入与来源时间，不能作为新的行情事实回写。
+
+持仓上的 `intraday_plan` 是用户编辑、可随任务冻结的纪律事实；它不由模型、历史报告或刷新适配器写入。Skill 必须覆盖所有真实持仓，并在规则缺失时明确缺口，而不是猜测价格线。执行器可以联网取得解释异动的公开资料，但只能写入该任务的 `research-sources.md` 与 `result.md`，不得写入交易、持仓、成本或观察条件。
 
 未来云端执行器应在租户限定的任务目录内沿用这一顺序：刷新适配器 → 冻结输入 → 隔离运行 `$investment-os-intraday-analysis` → 归档允许输出。实时推送、自动盯盘和交易执行不属于 IA-01。
 
