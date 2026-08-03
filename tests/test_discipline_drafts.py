@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +106,9 @@ class DisciplineDraftTests(unittest.TestCase):
         self.assertIn("action_card", prompt)
         self.assertIn("price-zones-v1", prompt)
         self.assertIn("减仓复核区", prompt)
+        self.assertIn("daily_candles", prompt)
+        self.assertIn("20／60 日区间", prompt)
+        self.assertIn("日内 high/low", prompt)
         self.assertIn("不要调用或复写 `$investment-research`", prompt)
         self.assertIn("discipline-draft.json", prompt)
         self.assertIn("不得修改、覆盖或将任何候选内容写回 portfolio", prompt)
@@ -174,6 +178,69 @@ class DisciplineDraftTests(unittest.TestCase):
         self.assertEqual(len(position["intraday_plan_versions"]), 2)
         self.assertEqual(position["intraday_plan_versions"][-1]["content"], "手动修订")
         self.assertEqual(position["intraday_plan_versions"][-1]["source"], {"kind": "manual"})
+
+    def test_discipline_data_packet_adds_nominal_daily_ranges_without_signal(self):
+        bundle_path = "market-data/a-share/2026-08-03/research/packet-001.json"
+        base = {"id": "packet-001", "file": bundle_path, "sources": {}, "errors": []}
+        candles = [
+            {"date": f"2026-07-{index:02d}", "open": 10 + index / 100, "close": 10.1 + index / 100,
+             "high": 10.3 + index / 100, "low": 9.9 + index / 100, "volume": 1000}
+            for index in range(1, 25)
+        ]
+        with mock.patch.object(server, "prepare_research_data", return_value=base), mock.patch.object(server, "eastmoney_daily_candles", return_value={
+            "provider": "eastmoney", "fetched_at": "2026-08-03 12:00:00 CST",
+            "price_basis": "日线未复权（fqt=0，名义交易价格）", "interval": "1d", "candles": candles,
+        }):
+            packet = server.prepare_discipline_data(self.paths, "a-share", "600350 / 山东高速")
+
+        self.assertEqual(packet["discipline_data_version"], "investment-os/discipline-data-v1")
+        self.assertEqual(packet["sources"]["daily_candles"]["status"], "ready")
+        self.assertEqual(packet["price_stats"]["range_20d"]["low"], 9.95)
+        self.assertNotIn("recommendation", packet["price_stats"])
+        self.assertTrue((self.paths["root"] / bundle_path).is_file())
+
+    def test_discipline_data_packet_marks_recent_cached_candles_as_partial_on_provider_failure(self):
+        candles = [
+            {"date": f"2026-07-{index:02d}", "open": 10, "close": 10.1,
+             "high": 10.3, "low": 9.9, "volume": 1000}
+            for index in range(1, 25)
+        ]
+        daily = {"provider": "eastmoney", "fetched_at": "2026-08-03 12:00:00 CST",
+                 "price_basis": "日线未复权（fqt=0，名义交易价格）", "interval": "1d", "candles": candles}
+        server.cache_discipline_candles(self.paths, "a-share", "600350", daily)
+        base = {"id": "packet-cache", "file": "market-data/a-share/2026-08-03/research/packet-cache.json", "sources": {}, "errors": []}
+        with mock.patch.object(server, "prepare_research_data", return_value=base), mock.patch.object(server, "eastmoney_daily_candles", side_effect=ValueError("temporary upstream error")), mock.patch.object(server, "sina_daily_candles", side_effect=ValueError("fallback unavailable")):
+            packet = server.prepare_discipline_data(self.paths, "a-share", "600350 / 山东高速")
+
+        source = packet["sources"]["daily_candles"]
+        self.assertEqual(source["status"], "partial")
+        self.assertIn("temporary upstream error", source["fallback_reason"])
+        self.assertEqual(packet["price_stats"]["observations"], 24)
+        self.assertTrue(packet["errors"][0].startswith("近期日线实时刷新失败"))
+
+    def test_valid_structured_draft_without_markdown_gets_transparent_fallback_report(self):
+        run_dir = self.create_draft_run("draft-fallback")
+        document = server.read_json(run_dir / "discipline-draft.json", {})
+        document.update({
+            "action_card_format": "price-zones-v1",
+            "action_card": [
+                {"key": "hold", "price_zone": "10.90–11.20", "rule": "位于该区间时维持现有底仓，不因盘中波动改单。"},
+                {"key": "add", "price_zone": "10.50–10.80", "rule": "仅在非放量下跌且收盘确认后复核小幅加仓。"},
+                {"key": "reduce", "price_zone": "11.60–12.00", "rule": "到达该区后复核仓位和估值，不自动卖出。"},
+                {"key": "pause", "price_zone": "收盘跌破 10.50", "rule": "停止新增风险暴露并重新核验基本面。"},
+                {"key": "close_validation", "price_zone": "收回 11.10–11.20", "rule": "收盘站回该区后复核趋势与量能。"},
+            ],
+        })
+        server.write_json(run_dir / "discipline-draft.json", document)
+        record = server.read_json(run_dir / "record.json", {})
+
+        report_path = server.materialize_discipline_draft_report(run_dir, record)
+
+        self.assertEqual(report_path, run_dir / "result.md")
+        content = report_path.read_text(encoding="utf-8")
+        self.assertIn("结构化行动卡归档生成", content)
+        self.assertIn("10.50–10.80", content)
+        self.assertIn("不会自动交易", content)
 
 
 if __name__ == "__main__":

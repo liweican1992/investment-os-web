@@ -672,7 +672,7 @@ def instrument_analysis_history(paths: dict[str, Path], market: str, symbol: str
             "association": association,
             "association_label": ANALYSIS_ASSOCIATIONS[association]["label"],
             "direct_target": association == "target",
-            "has_archived_report": has_archived_report(record, resolve_report_file(run_dir)),
+            "has_archived_report": has_archived_report(record, resolve_report_file(run_dir) or materialize_discipline_draft_report(run_dir, record)),
         })
     return sorted(
         history,
@@ -831,6 +831,59 @@ def validate_discipline_draft(document: Any, expected_key: str, expected_analysi
     }, ""
 
 
+def render_discipline_draft_markdown(draft: dict[str, Any]) -> str:
+    """Render a readable archive when Codex supplied JSON but missed Markdown."""
+    lines = [
+        "# 交易纪律候选行动卡",
+        "",
+        "> 此报告由同一任务中已校验的结构化行动卡归档生成。Codex 未写入完整 Markdown 正文；以下内容不补造模型研究结论。",
+        "",
+        "## 五项行动卡",
+        "",
+        "| 行动 | 价格区间 | 条件／动作 |",
+        "|---|---|---|",
+    ]
+    for item in draft.get("action_card") or []:
+        lines.append(f"| {item.get('label', item.get('key', '—'))} | {item.get('price_zone', '—')} | {item.get('rule', '—')} |")
+    lines.extend(["", "## 生成依据", ""])
+    lines.extend(f"- {item}" for item in draft.get("rationale") or [])
+    lines.extend(["", "## 数据缺口与下一步", ""])
+    gaps = draft.get("data_gaps") or []
+    validations = draft.get("next_validation") or []
+    lines.extend(f"- 资料缺口：{item}" for item in gaps)
+    lines.extend(f"- 下一验证：{item}" for item in validations)
+    lines.extend(["", "## 来源", ""])
+    lines.extend(f"- {item}" for item in draft.get("source_refs") or [])
+    lines.extend([
+        "", "## 采用提示", "",
+        "这是一份候选纪律。只有在标的档案中点击“采用这份纪律”后，五项规则才会写入当前盘中纪律；它不会自动交易或修改持仓。",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def materialize_discipline_draft_report(run_dir: Path | None, record: dict[str, Any]) -> Path | None:
+    """Recover a viewable archive from a valid structured discipline draft.
+
+    A few older CLI runs correctly produced ``discipline-draft.json`` but
+    omitted ``result.md``.  The JSON is already task-bound and validated, so a
+    deterministic rendering is safer than pretending the task had no report.
+    """
+    if not run_dir or record.get("analysis_type") != "discipline-draft" or record.get("status") != "completed":
+        return None
+    result_path = run_dir / "result.md"
+    if result_path.is_file():
+        return result_path
+    key = str(record.get("instrument_key") or "")
+    analysis_id = str(record.get("id") or "")
+    draft, _ = validate_discipline_draft(read_json(run_dir / "discipline-draft.json", None), key, analysis_id)
+    if not draft:
+        return None
+    with WRITE_LOCK:
+        if not result_path.is_file():
+            result_path.write_text(render_discipline_draft_markdown(draft), encoding="utf-8")
+    return result_path
+
+
 def position_plan_versions(position: dict[str, Any]) -> list[dict[str, Any]]:
     values = position.get("intraday_plan_versions")
     return [dict(value) for value in values if isinstance(value, dict)] if isinstance(values, list) else []
@@ -864,9 +917,11 @@ def discipline_drafts(paths: dict[str, Path], market: str, symbol: str) -> list[
             continue
         draft, error = validate_discipline_draft(read_json(run_dir / "discipline-draft.json", None), key, str(record.get("id", "")))
         if draft:
-            candidates.append({**draft, "has_archived_report": has_archived_report(record, resolve_report_file(run_dir)), "created_at": record.get("created_at")})
+            result_path = resolve_report_file(run_dir) or materialize_discipline_draft_report(run_dir, record)
+            candidates.append({**draft, "has_archived_report": has_archived_report(record, result_path), "created_at": record.get("created_at")})
         elif (run_dir / "discipline-draft.json").exists():
-            candidates.append({"analysis_id": record.get("id"), "generated_at": record.get("created_at"), "invalid": True, "error": error, "has_archived_report": has_archived_report(record, resolve_report_file(run_dir)), "created_at": record.get("created_at")})
+            result_path = resolve_report_file(run_dir) or materialize_discipline_draft_report(run_dir, record)
+            candidates.append({"analysis_id": record.get("id"), "generated_at": record.get("created_at"), "invalid": True, "error": error, "has_archived_report": has_archived_report(record, result_path), "created_at": record.get("created_at")})
     return sorted(candidates, key=lambda item: str(item.get("generated_at") or item.get("created_at") or ""), reverse=True)
 
 
@@ -1064,6 +1119,120 @@ def eastmoney_announcements(symbol: str) -> dict[str, Any]:
     }
 
 
+def eastmoney_daily_candles(symbol: str, limit: int = 60) -> dict[str, Any]:
+    """Fetch nominal A-share daily bars for human price-zone review.
+
+    Discipline price zones need a stable, tradeable price basis.  We therefore
+    deliberately request *unadjusted* daily bars (``fqt=0``), rather than a
+    convenient-but-incompatible forward-adjusted series.  This function only
+    returns market facts; it never derives a buy/sell recommendation.
+    """
+    if not re.fullmatch(r"\d{6}", symbol):
+        raise ValueError("A 股日线代码格式不正确")
+    market_id = "1" if symbol.startswith(("5", "6", "9")) else "0"
+    query = urlencode({
+        "secid": f"{market_id}.{symbol}",
+        "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "klt": "101",
+        "fqt": "0",
+        "beg": "0",
+        "end": "20500101",
+        "lmt": str(max(20, min(limit, 240))),
+    })
+    request = Request(
+        f"https://push2his.eastmoney.com/api/qt/stock/kline/get?{query}",
+        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)", "Referer": "https://quote.eastmoney.com/"},
+    )
+    payload: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            candidate = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+            if not isinstance(candidate, dict):
+                raise ValueError("东方财富日线响应格式不正确")
+            payload = candidate
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if attempt == 0:
+                time.sleep(0.25)
+    if payload is None:
+        raise ValueError(f"东方财富日线请求失败（已重试）：{last_error}")
+    rows = payload.get("data", {}).get("klines", [])
+    candles: list[dict[str, Any]] = []
+    for row in rows if isinstance(rows, list) else []:
+        fields = str(row).split(",")
+        if len(fields) < 6:
+            continue
+        try:
+            candle = {
+                "date": fields[0], "open": float(fields[1]), "close": float(fields[2]),
+                "high": float(fields[3]), "low": float(fields[4]), "volume": float(fields[5]),
+            }
+        except (TypeError, ValueError):
+            continue
+        if candle["close"] > 0 and candle["high"] > 0 and candle["low"] > 0:
+            candles.append(candle)
+    if len(candles) < 20:
+        raise ValueError("东方财富返回的有效日线不足 20 根")
+    return {
+        "provider": "eastmoney", "fetched_at": now(), "price_basis": "日线未复权（fqt=0，名义交易价格）",
+        "interval": "1d", "candles": candles[-limit:],
+    }
+
+
+def sina_daily_candles(symbol: str, limit: int = 60) -> dict[str, Any]:
+    """Fallback A-share daily bars when Eastmoney is transiently unavailable."""
+    if not re.fullmatch(r"\d{6}", symbol):
+        raise ValueError("A 股日线代码格式不正确")
+    sina_symbol = f"{'sh' if symbol.startswith(('5', '6', '9')) else 'sz'}{symbol}"
+    query = urlencode({"symbol": sina_symbol, "scale": "240", "ma": "no", "datalen": str(max(60, min(limit, 240)))})
+    request = Request(
+        f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?{query}",
+        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)", "Referer": "https://finance.sina.com.cn/"},
+    )
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    candles: list[dict[str, Any]] = []
+    for row in payload if isinstance(payload, list) else []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            candle = {
+                "date": str(row.get("day") or "")[:10], "open": float(row.get("open")), "close": float(row.get("close")),
+                "high": float(row.get("high")), "low": float(row.get("low")), "volume": float(row.get("volume") or 0),
+            }
+        except (TypeError, ValueError):
+            continue
+        if candle["date"] and candle["close"] > 0 and candle["high"] > 0 and candle["low"] > 0:
+            candles.append(candle)
+    if len(candles) < 20:
+        raise ValueError("新浪返回的有效日线不足 20 根")
+    return {
+        "provider": "sina", "fetched_at": now(),
+        "price_basis": "日线名义交易价格（新浪接口未声明复权口径）", "interval": "1d", "candles": candles[-limit:],
+    }
+
+
+def daily_price_stats(candles: Any) -> dict[str, Any]:
+    """Summarise windows as facts, keeping price-zone judgment with Codex."""
+    rows = [item for item in candles if isinstance(item, dict)] if isinstance(candles, list) else []
+    result: dict[str, Any] = {"observations": len(rows)}
+    if rows:
+        result["latest"] = {"date": rows[-1].get("date"), "close": rows[-1].get("close")}
+    for window in (5, 20, 60):
+        sample = rows[-window:]
+        highs = [float(item["high"]) for item in sample if isinstance(item.get("high"), (int, float))]
+        lows = [float(item["low"]) for item in sample if isinstance(item.get("low"), (int, float))]
+        if highs and lows:
+            result[f"range_{len(sample)}d"] = {
+                "high": round(max(highs), 3), "low": round(min(lows), 3),
+                "start": sample[0].get("date"), "end": sample[-1].get("date"),
+            }
+    return result
+
+
 def prepare_research_data(paths: dict[str, Path], market: str, target: str, research_mode: str) -> dict[str, Any]:
     """Fetch a minimal, source-labelled data bundle before an immutable research run."""
     mode = RESEARCH_MODES[research_mode]
@@ -1117,6 +1286,108 @@ def prepare_research_data(paths: dict[str, Path], market: str, target: str, rese
     bundle["file"] = str(bundle_path.relative_to(paths["root"]))
     with WRITE_LOCK:
         write_json(bundle_path, bundle)
+    return bundle
+
+
+def discipline_data_summary(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Keep the generator prompt focused on the frozen facts that set zones."""
+    quote = bundle.get("quote") if isinstance(bundle.get("quote"), dict) else {}
+    stats = bundle.get("price_stats") if isinstance(bundle.get("price_stats"), dict) else {}
+    return {
+        "quote": {key: quote.get(key) for key in ("close", "previous_close", "high", "low", "provider", "date", "time") if quote.get(key) is not None},
+        "price_basis": bundle.get("daily_candles", {}).get("price_basis") if isinstance(bundle.get("daily_candles"), dict) else None,
+        "price_stats": stats,
+        "fundamentals_available": bool(bundle.get("fundamentals")),
+        "announcements_available": bool(bundle.get("announcements")),
+        "source_status": bundle.get("sources", {}),
+        "errors": bundle.get("errors", []),
+    }
+
+
+def discipline_candles_cache_path(paths: dict[str, Path], market: str, symbol: str) -> Path:
+    return paths["market_data"] / market / "discipline-cache" / f"{symbol}.json"
+
+
+def load_cached_discipline_candles(paths: dict[str, Path], market: str, symbol: str) -> dict[str, Any] | None:
+    """Use only a recent, source-labelled cache when a provider is transiently down."""
+    cache_path = discipline_candles_cache_path(paths, market, symbol)
+    cached = read_json(cache_path, None)
+    if not isinstance(cached, dict) or not isinstance(cached.get("candles"), list) or len(cached["candles"]) < 20:
+        return None
+    try:
+        age_seconds = max(0.0, time.time() - cache_path.stat().st_mtime)
+    except OSError:
+        return None
+    if age_seconds > 7 * 24 * 60 * 60:
+        return None
+    return {**cached, "cache_age_seconds": round(age_seconds, 1)}
+
+
+def cache_discipline_candles(paths: dict[str, Path], market: str, symbol: str, daily: dict[str, Any]) -> None:
+    cache_path = discipline_candles_cache_path(paths, market, symbol)
+    cached = {**daily, "cached_at": now(), "symbol": symbol}
+    with WRITE_LOCK:
+        write_json(cache_path, cached)
+
+
+def prepare_discipline_data(paths: dict[str, Path], market: str, target: str) -> dict[str, Any]:
+    """Create a source-labelled, immutable data packet for a discipline task.
+
+    The base packet intentionally reuses the ordinary buy-check adapter.  The
+    added daily-bar block gives the model factual 5/20/60-day ranges without
+    embedding an opinionated server-side trade signal.
+    """
+    bundle = prepare_research_data(paths, market, target, "buy-check")
+    bundle["discipline_data_version"] = "investment-os/discipline-data-v1"
+    bundle["discipline_purpose"] = "price-zone facts for a reviewable discipline draft; not an automated signal"
+    symbol = target_symbol(market, target)
+    if market == "a-share" and symbol:
+        try:
+            daily = eastmoney_daily_candles(symbol)
+            cache_discipline_candles(paths, market, symbol, daily)
+            bundle["daily_candles"] = daily
+            bundle["price_stats"] = daily_price_stats(daily.get("candles"))
+            bundle["sources"]["daily_candles"] = {
+                "status": "ready", "provider": daily["provider"], "fetched_at": daily["fetched_at"],
+                "price_basis": daily["price_basis"],
+            }
+        except Exception as exc:  # noqa: BLE001
+            eastmoney_error = str(exc)
+            try:
+                daily = sina_daily_candles(symbol)
+                cache_discipline_candles(paths, market, symbol, daily)
+                bundle["daily_candles"] = daily
+                bundle["price_stats"] = daily_price_stats(daily.get("candles"))
+                bundle["sources"]["daily_candles"] = {
+                    "status": "ready", "provider": daily["provider"], "fetched_at": daily["fetched_at"],
+                    "price_basis": daily["price_basis"], "fallback_reason": f"东方财富降级：{eastmoney_error}",
+                }
+                bundle["errors"].append(f"近期日线已由新浪降级补齐：{eastmoney_error}")
+                bundle["discipline_summary"] = discipline_data_summary(bundle)
+                with WRITE_LOCK:
+                    write_json(Path(str(bundle["file"])) if Path(str(bundle["file"])).is_absolute() else paths["root"] / str(bundle["file"]), bundle)
+                return bundle
+            except Exception as fallback_exc:  # noqa: BLE001
+                cached = load_cached_discipline_candles(paths, market, symbol)
+                if cached:
+                    bundle["daily_candles"] = cached
+                    bundle["price_stats"] = daily_price_stats(cached.get("candles"))
+                    bundle["sources"]["daily_candles"] = {
+                        "status": "partial", "provider": cached.get("provider", "eastmoney"),
+                        "fetched_at": cached.get("fetched_at"), "price_basis": cached.get("price_basis"),
+                        "cache_age_seconds": cached.get("cache_age_seconds"), "fallback_reason": f"东方财富：{eastmoney_error}；新浪：{fallback_exc}",
+                    }
+                    bundle["errors"].append(f"近期日线实时刷新失败，已使用本机缓存：东方财富：{eastmoney_error}；新浪：{fallback_exc}")
+                else:
+                    bundle["sources"]["daily_candles"] = {"status": "error", "provider": "eastmoney/sina", "error": f"东方财富：{eastmoney_error}；新浪：{fallback_exc}"}
+                    bundle["errors"].append(f"近期日线：东方财富：{eastmoney_error}；新浪：{fallback_exc}")
+    else:
+        bundle["sources"]["daily_candles"] = {
+            "status": "missing", "note": "本版纪律数据包的近期日线适配器先覆盖 A 股；请勿据此编造价格区间。",
+        }
+    bundle["discipline_summary"] = discipline_data_summary(bundle)
+    with WRITE_LOCK:
+        write_json(Path(str(bundle["file"])) if Path(str(bundle["file"])).is_absolute() else paths["root"] / str(bundle["file"]), bundle)
     return bundle
 
 
@@ -1934,17 +2205,17 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 用户已确认的生成偏好（不可自行改写）：{json.dumps(preferences, ensure_ascii=False)}
 额外关注：{extra}
 
-先读取快照中的 `discipline_generator`、目标持仓、当前已确认纪律和可用的结构化研究摘要。只做足以支持行动阈值的必要公开资料核验：至少核对当前价、成本、近期高低点，以及能解释价格带的一项公司/基金公开事实（如最新分红、业绩、估值或关键公告）。不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
+先读取快照中的 `discipline_generator`、目标持仓、当前已确认纪律、`research_data` 和可用的结构化研究摘要。`research_data` 是服务端已冻结的来源标注数据包：其中的 `quote` 是当前价格事实，`daily_candles`（状态为 ready 或 partial）与 `price_stats` 是生成价格带的优先依据，`fundamentals` 与 `announcements` 只用于解释这些价格带的基本面锚点。若日线是 partial，必须在依据或资料缺口说明其缓存时间与局限。只做足以支持行动阈值的必要公开资料核验；不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
 
 硬性数据边界：
 1. `market_data.positions` 中此标的的数量、成本、现价及已有 `intraday_plan` 是唯一用户事实；不得修改、覆盖或将任何候选内容写回 portfolio、交易流水、观察池或决策台账。
 2. 可联网核验会改变本次五项规则的公司披露、关键事件或价格事实。每条实际使用的资料都必须写入 `{sources_file}`，包含用途、摘要、来源 URL、披露或访问时间、主/次来源与核验状态。
-3. 不读取旧报告或旧对话来假装它们是用户已确认规则。历史结构化摘要仅可作为快照明确提供的参考；不能编造价格线。若无法核验某一加仓或减仓区，必须把该项写成“当前价 X 附近，仅观察，不设候选区间”，并在资料缺口说明原因。
+3. 不读取旧报告或旧对话来假装它们是用户已确认规则。历史结构化摘要仅可作为快照明确提供的参考；不能编造价格线。日内 high/low 只能辅助判断当天波动，绝不能单独伪装为中短期加仓／减仓区。若 `daily_candles` 为 ready 或 partial，必须结合其 20／60 日区间、当前成本和至少一项可核验基本面锚点，给出明确的候选加仓区与减仓复核区（用户选择“暂不加仓”时，加仓区只记录为观察区，不建议执行）。若核心数据包确实缺失，才可写“当前价 X 附近，仅观察，不设候选区间”，并在资料缺口逐项说明原因。
 4. 每一项规则必须条件化、可读且不构成无条件买卖指令；模型不能自动采用或执行交易。“减仓”只可表述为价格到达后的复核区，不能伪装成自动卖出指令。
 
 完整 Markdown 报告必须写入 `{archive_file}`，但保持轻量：
 1. `## 五项行动卡`：用“行动｜价格区间｜条件／动作”三列展示持有、加仓、减仓、暂停、收盘验证五行规则。每项都必须有包含数字的价格坐标；加仓必须给候选加仓区或明确“当前价 X 附近仅观察”，减仓必须给减仓复核区，暂停必须给失效/暂停线，收盘验证必须给需要收回或跌破的价格线。
-2. `## 生成依据`：最多三条，只保留会改变这些规则的事实或反证。
+2. `## 生成依据`：最多三条，只保留会改变这些规则的事实或反证；说明至少一个价格带与冻结 20／60 日区间、成本或公开披露锚点的关系。
 3. `## 数据缺口与下一步`：最多三条；说明无法确认时如何收敛。
 4. `## 采用提示`：明确用户点击采用后才成为盘中分析读取的当前纪律。
 
@@ -2279,6 +2550,12 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         execution.update({"exit_code": process.returncode, "status": "completed" if process.returncode == 0 else "failed"})
         if process.returncode != 0:
             raise RuntimeError((stderr or stdout or "Codex 未返回错误详情").strip()[-1600:])
+        if not result_path.exists() and record.get("discipline_draft_requested"):
+            # The structured action card is independently validated below.  If
+            # Codex omitted only the Markdown deliverable, render a transparent
+            # derived report instead of losing an otherwise reviewable draft.
+            record_for_render = {**record, "status": "completed"}
+            materialize_discipline_draft_report(run_dir, record_for_render)
         if not result_path.exists():
             raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
         completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "候选行动卡已归档；请在标的档案审阅并手动采用。" if record["analysis_type"] == "discipline-draft" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
@@ -2498,7 +2775,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 analysis_id = parsed.path.rsplit("/", 1)[-1]
                 run_dir = analysis_path(self.paths, analysis_id)
                 record = read_json(run_dir / "record.json", {}) if run_dir else {}
-                result_path = resolve_report_file(run_dir)
+                result_path = resolve_report_file(run_dir) or materialize_discipline_draft_report(run_dir, record)
                 if not has_archived_report(record, result_path):
                     self.send_json({"error": "任务尚未完成并归档，暂不能打开报告。"}, HTTPStatus.CONFLICT)
                     return
@@ -2508,7 +2785,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 analysis_id = parsed.path.rsplit("/", 2)[-2]
                 run_dir = analysis_path(self.paths, analysis_id)
                 record = read_json(run_dir / "record.json", {}) if run_dir else {}
-                result_path = resolve_report_file(run_dir)
+                result_path = resolve_report_file(run_dir) or materialize_discipline_draft_report(run_dir, record)
                 if not has_archived_report(record, result_path):
                     self.send_json({"error": "任务尚未完成并归档，暂不能打开报告。"}, HTTPStatus.CONFLICT)
                     return
@@ -2520,7 +2797,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "未找到分析记录"}, HTTPStatus.NOT_FOUND)
                     return
                 record = read_json(run_dir / "record.json", {})
-                candidate_result = resolve_report_file(run_dir)
+                candidate_result = resolve_report_file(run_dir) or materialize_discipline_draft_report(run_dir, record)
                 archived_report = has_archived_report(record, candidate_result)
                 result_path = candidate_result if archived_report else None
                 is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
@@ -2646,9 +2923,13 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 run_dir = self.paths["analyses"] / today() / run_id
                 run_dir.mkdir(parents=True, exist_ok=False)
                 target = f"{symbol} / {instrument['name']}"
+                # Freeze an adapter-produced data packet before handing the
+                # task to Codex.  Provider failures are recorded in the packet
+                # and do not block a human-reviewable draft from being made.
+                discipline_data = prepare_discipline_data(self.paths, market, target)
                 record = {
                     "id": run_id, "market": market, "analysis_type": "discipline-draft", "research_mode": "",
-                    "research_mode_label": "交易纪律生成器", "research_bundle_id": "", "target": target,
+                    "research_mode_label": "交易纪律生成器", "research_bundle_id": discipline_data.get("id", ""), "target": target,
                     "notes": str(body.get("notes", "")).strip(), "instrument_key": instrument["key"],
                     "generator_preferences": preferences,
                     "discipline_draft_requested": True, "created_at": now(), "queued_at": now(), "status": "queued",
@@ -2663,11 +2944,12 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 } if profile else None
                 context = {
                     "schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record,
-                    "market_data": get_market_data(self.paths, market), "research_data": None,
+                    "market_data": get_market_data(self.paths, market), "research_data": discipline_data,
                     "discipline_generator": {
                         "preferences": preferences,
                         "current_plan": detail.get("discipline", {}).get("active_plan", ""),
                         "profile_reference": profile_reference,
+                        "research_data_summary": discipline_data.get("discipline_summary", {}),
                     },
                     "context_manifest": [{"id": instrument["key"], "kind": "instrument", "required": True, "selected_by": "discipline-draft"}],
                 }
