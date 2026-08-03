@@ -103,6 +103,8 @@ class DisciplineDraftTests(unittest.TestCase):
 
         self.assertIn("交易纪律生成器", prompt)
         self.assertIn("action_card", prompt)
+        self.assertIn("price-zones-v1", prompt)
+        self.assertIn("减仓复核区", prompt)
         self.assertIn("不要调用或复写 `$investment-research`", prompt)
         self.assertIn("discipline-draft.json", prompt)
         self.assertIn("不得修改、覆盖或将任何候选内容写回 portfolio", prompt)
@@ -132,6 +134,25 @@ class DisciplineDraftTests(unittest.TestCase):
         self.assertEqual([item["key"] for item in draft["action_card"]], ["hold", "add", "reduce", "pause", "close_validation"])
         self.assertTrue(draft["proposed_intraday_plan"].startswith("持有："))
         self.assertNotIn("模型冗余文本", draft["proposed_intraday_plan"])
+
+    def test_new_price_zone_card_requires_a_number_for_every_action(self):
+        action_card = [
+            {"key": "hold", "price_zone": "10.90–11.10", "rule": "位于当前持有区间时维持底仓，不因盘中波动改单。"},
+            {"key": "add", "price_zone": "10.50–10.80", "rule": "仅在非放量下跌且收盘确认后复核小幅加仓。"},
+            {"key": "reduce", "price_zone": "11.60–12.00", "rule": "到达该区只复核仓位和估值，不自动卖出。"},
+            {"key": "pause", "price_zone": "收盘跌破 10.50", "rule": "停止所有新增风险暴露，复核分红和基本面。"},
+            {"key": "close_validation", "price_zone": "收回 11.10–11.20", "rule": "收盘站回该区后确认趋势修复和量能。"},
+        ]
+
+        card, error = server.normalize_discipline_action_card(action_card, require_price_zones=True)
+
+        self.assertEqual(error, "")
+        self.assertEqual(card[1]["price_zone"], "10.50–10.80")
+        missing_price = [dict(item) for item in action_card]
+        missing_price[2]["price_zone"] = "等待确认"
+        invalid, invalid_error = server.normalize_discipline_action_card(missing_price, require_price_zones=True)
+        self.assertIsNone(invalid)
+        self.assertIn("价格坐标", invalid_error)
 
     def test_generator_preferences_require_explicit_supported_choices(self):
         preferences, error = server.normalize_discipline_preferences({

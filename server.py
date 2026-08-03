@@ -760,7 +760,7 @@ def normalize_discipline_preferences(raw: Any) -> tuple[dict[str, str] | None, s
     return normalized, ""
 
 
-def normalize_discipline_action_card(raw: Any) -> tuple[list[dict[str, str]] | None, str]:
+def normalize_discipline_action_card(raw: Any, require_price_zones: bool = False) -> tuple[list[dict[str, str]] | None, str]:
     """Keep the adoptable rule short and operational rather than research prose."""
     if raw is None:
         return None, ""
@@ -778,14 +778,17 @@ def normalize_discipline_action_card(raw: Any) -> tuple[list[dict[str, str]] | N
             return None, "行动卡规则缺失、重复或过长"
         if any(marker in rule for marker in ("尚未采用", "候选纪律", "当前纪律")):
             return None, "行动卡不得包含状态文案"
+        price_zone = " ".join(str(item.get("price_zone") or "").split())
+        if require_price_zones and (not 2 <= len(price_zone) <= 80 or not re.search(r"\d", price_zone)):
+            return None, "新版行动卡的每一项都必须有带数字的价格坐标"
         seen.add(key)
-        cards.append({"key": key, "label": expected[key], "rule": rule})
+        cards.append({"key": key, "label": expected[key], "rule": rule, "price_zone": price_zone})
     cards.sort(key=lambda item: [key for key, _ in DISCIPLINE_ACTIONS].index(item["key"]))
     return cards, ""
 
 
 def format_discipline_action_card(action_card: list[dict[str, str]]) -> str:
-    return "\n".join(f"{item['label']}：{item['rule']}" for item in action_card)
+    return "\n".join(f"{item['label']}｜{item['price_zone']}：{item['rule']}" if item.get("price_zone") else f"{item['label']}：{item['rule']}" for item in action_card)
 
 
 def validate_discipline_draft(document: Any, expected_key: str, expected_analysis_id: str) -> tuple[dict[str, Any] | None, str]:
@@ -796,7 +799,7 @@ def validate_discipline_draft(document: Any, expected_key: str, expected_analysi
         return None, "纪律草案 schema 不匹配"
     if document.get("instrument_key") != expected_key or document.get("analysis_id") != expected_analysis_id:
         return None, "纪律草案与本次标的或任务不匹配"
-    action_card, action_error = normalize_discipline_action_card(document.get("action_card"))
+    action_card, action_error = normalize_discipline_action_card(document.get("action_card"), document.get("action_card_format") == "price-zones-v1")
     if action_error:
         return None, action_error
     plan = format_discipline_action_card(action_card) if action_card else re.sub(r"^\s*尚未采用的候选纪律\s*[：:]\s*", "", str(document.get("proposed_intraday_plan") or "").strip())
@@ -1931,16 +1934,16 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 用户已确认的生成偏好（不可自行改写）：{json.dumps(preferences, ensure_ascii=False)}
 额外关注：{extra}
 
-先读取快照中的 `discipline_generator`、目标持仓、当前已确认纪律和可用的结构化研究摘要。只做足以支持行动阈值的必要公开资料核验；不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
+先读取快照中的 `discipline_generator`、目标持仓、当前已确认纪律和可用的结构化研究摘要。只做足以支持行动阈值的必要公开资料核验：至少核对当前价、成本、近期高低点，以及能解释价格带的一项公司/基金公开事实（如最新分红、业绩、估值或关键公告）。不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
 
 硬性数据边界：
 1. `market_data.positions` 中此标的的数量、成本、现价及已有 `intraday_plan` 是唯一用户事实；不得修改、覆盖或将任何候选内容写回 portfolio、交易流水、观察池或决策台账。
 2. 可联网核验会改变本次五项规则的公司披露、关键事件或价格事实。每条实际使用的资料都必须写入 `{sources_file}`，包含用途、摘要、来源 URL、披露或访问时间、主/次来源与核验状态。
-3. 不读取旧报告或旧对话来假装它们是用户已确认规则。历史结构化摘要仅可作为快照明确提供的参考；若资料不足，规则必须收敛为“观察／暂停／收盘验证”，不能编造具体价格线。
-4. 每一项规则必须条件化、可读且不构成无条件买卖指令；模型不能自动采用或执行交易。
+3. 不读取旧报告或旧对话来假装它们是用户已确认规则。历史结构化摘要仅可作为快照明确提供的参考；不能编造价格线。若无法核验某一加仓或减仓区，必须把该项写成“当前价 X 附近，仅观察，不设候选区间”，并在资料缺口说明原因。
+4. 每一项规则必须条件化、可读且不构成无条件买卖指令；模型不能自动采用或执行交易。“减仓”只可表述为价格到达后的复核区，不能伪装成自动卖出指令。
 
 完整 Markdown 报告必须写入 `{archive_file}`，但保持轻量：
-1. `## 五项行动卡`：仅展示持有、加仓、减仓、暂停、收盘验证五行规则。
+1. `## 五项行动卡`：用“行动｜价格区间｜条件／动作”三列展示持有、加仓、减仓、暂停、收盘验证五行规则。每项都必须有包含数字的价格坐标；加仓必须给候选加仓区或明确“当前价 X 附近仅观察”，减仓必须给减仓复核区，暂停必须给失效/暂停线，收盘验证必须给需要收回或跌破的价格线。
 2. `## 生成依据`：最多三条，只保留会改变这些规则的事实或反证。
 3. `## 数据缺口与下一步`：最多三条；说明无法确认时如何收敛。
 4. `## 采用提示`：明确用户点击采用后才成为盘中分析读取的当前纪律。
@@ -1951,12 +1954,13 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
   "instrument_key": "{record.get('instrument_key', '')}",
   "analysis_id": "{record.get('id', '')}",
   "generated_at": "含时区的生成完成时间",
+  "action_card_format": "price-zones-v1",
   "action_card": [
-    {{"key":"hold","rule":"8–180 字的持有条件"}},
-    {{"key":"add","rule":"8–180 字的加仓条件或明确暂不加仓"}},
-    {{"key":"reduce","rule":"8–180 字的减仓复核条件"}},
-    {{"key":"pause","rule":"8–180 字的暂停条件"}},
-    {{"key":"close_validation","rule":"8–180 字的收盘验证条件"}}
+    {{"key":"hold","price_zone":"包含数字的当前持有区间","rule":"8–180 字的持有条件"}},
+    {{"key":"add","price_zone":"包含数字的候选加仓区或当前仅观察价","rule":"8–180 字的加仓条件"}},
+    {{"key":"reduce","price_zone":"包含数字的减仓复核区","rule":"8–180 字的减仓复核条件"}},
+    {{"key":"pause","price_zone":"包含数字的暂停／失效线","rule":"8–180 字的暂停条件"}},
+    {{"key":"close_validation","price_zone":"包含数字的收盘验证线","rule":"8–180 字的收盘验证条件"}}
   ],
   "proposed_intraday_plan": "可重复五项行动卡，但最终采用文本以 action_card 为准",
   "rationale": ["可核验依据，最多三条"],
@@ -1964,7 +1968,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
   "data_gaps": ["资料缺口，最多三条，可为空"],
   "source_refs": ["URL 或明确来源名称，至少一条"]
 }}
-`action_card` 必须恰好五项且按上述 key；只写行动规则，不得出现“尚未采用”“候选纪律”“当前纪律”、长篇依据或指标堆砌。若缺少依据、验证项或来源，宁可不写 JSON；完整报告仍必须照常写入。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。
+`action_card` 必须恰好五项且按上述 key；每项都必须有 `price_zone`，其中必须带数字，禁止留空或用“视情况而定”替代。只写行动规则，不得出现“尚未采用”“候选纪律”“当前纪律”、长篇依据或指标堆砌。若缺少依据、验证项或来源，宁可不写 JSON；完整报告仍必须照常写入。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。
 
 仅供个人研究，不构成投资建议。"""
     if record["analysis_type"] == "morning":
