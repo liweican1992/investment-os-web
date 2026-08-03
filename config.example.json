@@ -1,0 +1,10 @@
+{
+  "schema": "investment-os/local-config-v1",
+  "workspace": "~/Documents/InvestmentOS",
+  "skills_target": "~/.codex/skills",
+  "openbb": {
+    "enabled": false,
+    "port": 6900,
+    "note": "Run scripts/setup-local.py --with-openbb to create and configure the managed runtime. Do not put API keys or Codex credentials here."
+  }
+}

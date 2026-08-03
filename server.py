@@ -190,7 +190,7 @@ def openbb_service_config(paths: dict[str, Path]) -> dict[str, Any]:
     configured = document.get("services", {}).get("openbb", {}) if isinstance(document, dict) else {}
     if not isinstance(configured, dict):
         configured = {}
-    default_python = Path.home() / "Desktop" / "AI美股" / "openbb-local" / ".venv" / "bin" / "python"
+    default_python = APP_ROOT / ".runtime" / "openbb" / "bin" / "python"
     python_value = os.environ.get("INVESTMENT_OS_OPENBB_PYTHON") or configured.get("python") or str(default_python)
     python_path = Path(str(python_value)).expanduser()
     try:
@@ -1061,7 +1061,7 @@ def execution_profile(analysis_type: str = "", network_supplement: bool = False)
             version = "版本读取失败"
     openbb_cli = shutil.which("openbb")
     openbb_python = False
-    candidates = [shutil.which("python3") or "python3", str(Path.home() / "Desktop" / "AI美股" / "openbb-local" / ".venv" / "bin" / "python")]
+    candidates = [shutil.which("python3") or "python3", str(APP_ROOT / ".runtime" / "openbb" / "bin" / "python")]
     for candidate in candidates:
         try:
             if subprocess.run([candidate, "-c", "from importlib.util import find_spec; assert find_spec('openbb') and find_spec('openbb_platform_api')"], capture_output=True, text=True, timeout=3, check=False).returncode == 0:

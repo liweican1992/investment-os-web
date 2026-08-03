@@ -2,5 +2,8 @@
 __pycache__/
 *.py[cod]
 dist/
+.runtime/
+# Local distribution setup state; the application and user workspace stay separate.
+.installation/
 # Personal migration seed; runtime data belongs in the external workspace.
 data.json

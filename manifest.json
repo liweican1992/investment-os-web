@@ -1,0 +1,21 @@
+{
+  "schema": "investment-os/distribution-v1",
+  "app_version": "0.7.0",
+  "workspace_schema": "investment-os/workspace-v1",
+  "entry_points": {
+    "bootstrap": "scripts/bootstrap.sh",
+    "setup": "scripts/setup-local.py",
+    "command": "scripts/investment-os"
+  },
+  "requirements": {
+    "python": ">=3.9",
+    "codex_cli": "required for research tasks; installed and logged in by each user",
+    "openbb": "optional; setup-local.py can install an app-managed runtime when Python >=3.10 is available"
+  },
+  "privacy": {
+    "workspace_is_external": true,
+    "copies_credentials": false,
+    "copies_analysis_archives": false,
+    "copies_portfolios": false
+  }
+}

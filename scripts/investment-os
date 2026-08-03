@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+COMMAND=${1:-setup}
+if [ "$#" -gt 0 ]; then shift; fi
+
+case "$COMMAND" in
+  setup) exec python3 "$ROOT/scripts/setup-local.py" "$@" ;;
+  doctor) exec python3 "$ROOT/scripts/setup-local.py" --doctor "$@" ;;
+  serve) exec python3 "$ROOT/scripts/setup-local.py" --serve "$@" ;;
+  *)
+    echo "Usage: scripts/investment-os {setup|doctor|serve} [options]" >&2
+    exit 2
+    ;;
+esac
