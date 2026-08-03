@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 — 2026-08-03
+
+- 一键安装的 `--with-openbb` 现在会先在本机保守检测并实际导入校验可用 OpenBB 运行时：支持已有工作区配置、显式/环境变量路径、当前虚拟环境、正在运行的 OpenBB API、`openbb` 命令及常见 Python；验证成功就复用，绝不对外部环境执行 pip 安装或升级。
+- 没有可用运行时时才创建项目受管 `.runtime/openbb`；可用 `--force-managed-openbb` 明确跳过复用。`doctor` 会显示是否发现可复用运行时及发现方式，不读取持仓或凭据。
+
 ## 0.7.0 — 2026-08-03
 
 - 新增可分发本地安装入口：`scripts/investment-os setup|doctor|serve`、`scripts/setup-local.py` 与固定 tag 的 `scripts/bootstrap.sh`。同事可创建独立工作区、安装仓库声明的 Skills，并在安装后获得本机依赖诊断；安装器拒绝覆盖已有应用目录和同名 Skill（除非显式确认）。

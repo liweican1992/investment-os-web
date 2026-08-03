@@ -54,7 +54,67 @@ class DistributionTests(unittest.TestCase):
 
         self.assertEqual(document["timezone"], "Asia/Shanghai")
         self.assertEqual(document["services"]["openbb"]["python"], str(runtime_python.resolve()))
+        self.assertTrue(document["services"]["openbb"]["managed"])
         self.assertEqual(document["services"]["openbb"]["managed_by"], "investment-os/setup-local.py")
+
+    def test_setup_reuses_a_verified_workspace_openbb_runtime_without_installing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "workspace"
+            workspace.mkdir()
+            existing_python = Path(temporary) / "existing-openbb" / "bin" / "python"
+            existing_python.parent.mkdir(parents=True)
+            existing_python.touch()
+            (workspace / "workspace.yaml").write_text(
+                json.dumps({"services": {"openbb": {"python": str(existing_python)}}}), encoding="utf-8"
+            )
+
+            with mock.patch.object(setup, "openbb_runtime_check", return_value=(True, "")), mock.patch.object(setup, "running_openbb_python_candidates", return_value=[]):
+                detected = setup.find_existing_openbb_runtime(workspace)
+
+        self.assertEqual(detected, {"python": str(existing_python.resolve()), "source": "workspace.yaml"})
+
+    def test_invalid_existing_openbb_configuration_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "workspace"
+            workspace.mkdir()
+            (workspace / "workspace.yaml").write_text(
+                json.dumps({"services": {"openbb": {"python": "/missing/openbb/python"}}}), encoding="utf-8"
+            )
+            with mock.patch.object(setup, "openbb_runtime_check", return_value=(False, "missing packages")), mock.patch.object(setup, "running_openbb_python_candidates", return_value=[]):
+                detected = setup.find_existing_openbb_runtime(workspace)
+
+        self.assertIsNone(detected)
+
+    def test_external_runtime_configuration_is_marked_unmanaged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "workspace"
+            workspace.mkdir()
+            external_python = Path(temporary) / "external-openbb" / "bin" / "python"
+            external_python.parent.mkdir(parents=True)
+            external_python.touch()
+
+            setup.configure_openbb(workspace, external_python, managed=False, detected_from="running OpenBB API")
+            document = json.loads((workspace / "workspace.yaml").read_text(encoding="utf-8"))
+
+        self.assertFalse(document["services"]["openbb"]["managed"])
+        self.assertNotIn("managed_by", document["services"]["openbb"])
+        self.assertEqual(document["services"]["openbb"]["detected_from"], "running OpenBB API")
+
+    def test_force_managed_option_is_declared_for_deliberate_non_reuse(self):
+        content = (APP_ROOT / "scripts" / "setup-local.py").read_text(encoding="utf-8")
+
+        self.assertIn("--force-managed-openbb", content)
+        self.assertIn("else find_existing_openbb_runtime", content)
+
+    def test_running_api_discovery_uses_process_executable_not_shell_split_path(self):
+        process_listing = mock.Mock(stdout="123 /Applications/OpenBB Python -m uvicorn openbb_platform_api.main:app\n")
+        process_path = mock.Mock(stdout="/Applications/OpenBB Python\n")
+        with mock.patch.object(setup.subprocess, "run", side_effect=[process_listing, process_path]) as run:
+            candidates = setup.running_openbb_python_candidates()
+
+        self.assertEqual(candidates, ["/Applications/OpenBB Python"])
+        self.assertEqual(run.call_args_list[0].args[0], ["ps", "-axo", "pid=,command="])
+        self.assertEqual(run.call_args_list[1].args[0], ["ps", "-p", "123", "-o", "comm="])
 
     def test_openbb_runtime_creation_uses_selected_compatible_python(self):
         with tempfile.TemporaryDirectory() as temporary:

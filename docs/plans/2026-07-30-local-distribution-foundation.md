@@ -80,3 +80,16 @@
 3. Confirm `git status --short` is clean after the release build and no personal paths/portfolio symbols appear in the artifact's content manifest.
 4. Run `rtk python3 -m unittest discover -v`, `rtk python3 -m py_compile server.py`, `rtk node --check app.js`, and `rtk git diff --check`.
 5. Update the Backlog to `verified` only after a fresh-machine simulation passes; update version/changelog, commit and tag after user acceptance.
+
+### Task 6: Reuse a validated local OpenBB runtime
+
+**Files:**
+- Modify: `scripts/setup-local.py`
+- Modify: `tests/test_distribution.py`
+- Modify: `docs/INSTALL.md`, `README.md`, `docs/sdd/PRD.md`, `docs/sdd/architecture.md`
+
+1. Before provisioning `.runtime/openbb`, conservatively discover candidate runtimes from explicit configuration, the user workspace, an active local API, the `openbb` command and common Python executables; never crawl the user's home directory.
+2. Validate every candidate by importing both `openbb` and `openbb_platform_api`. A valid external runtime is only referenced in the user's workspace config and must never be installed into, upgraded or stopped by the application.
+3. If no candidate is valid, retain the existing managed-runtime path. Provide `--force-managed-openbb` so a user can deliberately bypass reuse.
+4. Extend `doctor` with a non-sensitive discovery result and test valid reuse, invalid configured paths, external-runtime metadata, force-managed declaration and macOS process paths containing spaces.
+5. Run distribution tests, Python compilation, a real `--dry-run` discovery check, and `git diff --check` before release.

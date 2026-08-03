@@ -1,6 +1,6 @@
 # Investment OS Web
 
-当前版本：`0.7.0`
+当前版本：`0.7.1`
 
 本机优先的投资工作台。网页维护 A 股和美股的持仓/观察池；每一次手动分析都会冻结输入快照，再使用本机已登录的 Codex 调用现有投资研究 Skills。
 
@@ -25,7 +25,7 @@ python3 server.py --workspace /absolute/path/to/InvestmentOS
 ./scripts/investment-os serve
 ```
 
-安装器在用户自己的 `Documents/InvestmentOS` 创建工作区，安装内置 Skills；`--with-openbb` 会把 OpenBB 安装在该应用目录的 `.runtime/openbb`，不会引用开发者电脑路径、覆盖已有安装目录，或复制任何持仓、报告、密钥和 Codex 登录态。OpenBB 需要 Python 3.10+；普通网页服务仍支持 Python 3.9+。`./scripts/investment-os doctor` 可在不写入数据的前提下检查本机环境。
+安装器在用户自己的 `Documents/InvestmentOS` 创建工作区并安装内置 Skills；`--with-openbb` 会先验证本机已有 OpenBB SDK/API，验证通过即复用且绝不修改该环境；未发现可用运行时时，才在应用目录的 `.runtime/openbb` 创建受管环境。`--force-managed-openbb` 可显式跳过复用。安装器不会引用开发者电脑路径、覆盖已有安装目录，或复制任何持仓、报告、密钥和 Codex 登录态。OpenBB 需要 Python 3.10+；普通网页服务仍支持 Python 3.9+。`./scripts/investment-os doctor` 可在不写入数据的前提下检查本机环境。
 
 ## 安装内置投研 Skills
 

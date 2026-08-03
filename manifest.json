@@ -1,6 +1,6 @@
 {
   "schema": "investment-os/distribution-v1",
-  "app_version": "0.7.0",
+  "app_version": "0.7.1",
   "workspace_schema": "investment-os/workspace-v1",
   "entry_points": {
     "bootstrap": "scripts/bootstrap.sh",
@@ -10,7 +10,7 @@
   "requirements": {
     "python": ">=3.9",
     "codex_cli": "required for research tasks; installed and logged in by each user",
-    "openbb": "optional; setup-local.py can install an app-managed runtime when Python >=3.10 is available"
+    "openbb": "optional; setup-local.py validates and reuses an existing local runtime before creating an app-managed Python >=3.10 runtime"
   },
   "privacy": {
     "workspace_is_external": true,
