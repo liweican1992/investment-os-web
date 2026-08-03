@@ -78,6 +78,17 @@ class DisciplineDraftTests(unittest.TestCase):
         self.assertEqual(position["intraday_plan"], adopted["intraday_plan"])
         self.assertEqual(position["intraday_plan_versions"][-1]["source"], {"kind": "discipline-draft", "analysis_id": "draft-001"})
 
+    def test_validator_strips_model_status_prefix_from_adoptable_plan(self):
+        run_dir = self.create_draft_run("draft-prefixed")
+        document = server.read_json(run_dir / "discipline-draft.json", {})
+        document["proposed_intraday_plan"] = "尚未采用的候选纪律：盘中不因单日波动改变仓位，收盘后复核。"
+        server.write_json(run_dir / "discipline-draft.json", document)
+
+        draft, error = server.validate_discipline_draft(document, "a-share:601939", "draft-prefixed")
+
+        self.assertEqual(error, "")
+        self.assertEqual(draft["proposed_intraday_plan"], "盘中不因单日波动改变仓位，收盘后复核。")
+
     def test_prompt_requires_draft_file_and_never_auto_writes_portfolio(self):
         run_dir = self.paths["analyses"] / "2026-08-03" / "draft-001"
         prompt = server.create_prompt({

@@ -740,7 +740,7 @@ def validate_discipline_draft(document: Any, expected_key: str, expected_analysi
         return None, "纪律草案 schema 不匹配"
     if document.get("instrument_key") != expected_key or document.get("analysis_id") != expected_analysis_id:
         return None, "纪律草案与本次标的或任务不匹配"
-    plan = str(document.get("proposed_intraday_plan") or "").strip()
+    plan = re.sub(r"^\s*尚未采用的候选纪律\s*[：:]\s*", "", str(document.get("proposed_intraday_plan") or "").strip())
     if not plan or len(plan) > 1200:
         return None, "纪律草案缺少有效的候选纪律"
     generated_at = str(document.get("generated_at") or "").strip()
@@ -1890,7 +1890,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
   "instrument_key": "{record.get('instrument_key', '')}",
   "analysis_id": "{record.get('id', '')}",
   "generated_at": "含时区的生成完成时间",
-  "proposed_intraday_plan": "一段不超过 1200 字、可供用户采用的条件化盘中纪律；明确不做什么及收盘前验证什么",
+  "proposed_intraday_plan": "一段不超过 1200 字、可供用户采用的条件化盘中纪律；只写纪律正文，不得包含‘尚未采用’、‘候选纪律’、‘当前纪律’等状态前缀；明确不做什么及收盘前验证什么",
   "rationale": ["可核验依据，最多五条"],
   "next_validation": ["下一验证条件，最多五条"],
   "data_gaps": ["资料缺口，最多五条，可为空"],
