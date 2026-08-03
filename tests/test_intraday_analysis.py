@@ -21,7 +21,7 @@ class IntradayAnalysisTests(unittest.TestCase):
     def test_intraday_preflight_refreshes_before_freeze_for_both_markets(self):
         for market in ("a-share", "us"):
             with self.subTest(market=market):
-                preflight = server.analysis_preflight(self.paths, market, "intraday")
+                preflight = server.analysis_preflight(self.paths, market, "intraday", after_close_confirmed=True)
 
                 self.assertTrue(preflight["can_start"])
                 self.assertTrue(preflight["refresh_before_freeze"])

@@ -1,0 +1,106 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+APP_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(APP_ROOT))
+import server  # noqa: E402
+
+
+class DisciplineDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.paths = server.workspace_paths(Path(self.temporary.name))
+        server.ensure_workspace(self.paths["root"])
+        server.write_json(self.paths["portfolios"] / "a-share.yaml", {
+            "market": "a-share",
+            "positions": [{"symbol": "601939", "name": "建设银行", "quantity": 100, "cost": 9.5, "intraday_plan": ""}],
+        })
+        server.write_json(self.paths["watchlists"] / "a-share.yaml", {"market": "a-share", "items": []})
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def create_draft_run(self, run_id="draft-001"):
+        run_dir = self.paths["analyses"] / "2026-08-03" / run_id
+        record = {
+            "id": run_id, "market": "a-share", "analysis_type": "discipline-draft", "status": "completed",
+            "created_at": "2026-08-03 12:00:00 CST", "instrument_key": "a-share:601939",
+            "discipline_draft_requested": True, "target": "601939 / 建设银行",
+        }
+        server.write_json(run_dir / "record.json", record)
+        server.write_json(run_dir / "discipline-draft.json", {
+            "schema": server.DISCIPLINE_DRAFT_SCHEMA,
+            "instrument_key": "a-share:601939",
+            "analysis_id": run_id,
+            "generated_at": "2026-08-03 12:05:00 CST",
+            "proposed_intraday_plan": "仅在收盘确认后复核；盘中不因单日波动改变仓位。",
+            "rationale": ["已核验公开披露"],
+            "next_validation": ["核验下一次业绩披露"],
+            "data_gaps": ["行业数据待交叉核验"],
+            "source_refs": ["https://example.com/source"],
+        })
+        return run_dir
+
+    def test_detail_exposes_valid_draft_without_changing_current_plan(self):
+        self.create_draft_run()
+
+        detail = server.instrument_detail(self.paths, "a-share", "601939")
+
+        self.assertEqual(detail["discipline"]["active_plan"], "")
+        self.assertTrue(detail["discipline"]["can_generate"])
+        self.assertEqual(detail["discipline"]["drafts"][0]["analysis_id"], "draft-001")
+        self.assertIn("收盘确认", detail["discipline"]["drafts"][0]["proposed_intraday_plan"])
+
+    def test_detail_exposes_pending_draft_to_prevent_duplicate_submission(self):
+        run_dir = self.paths["analyses"] / "2026-08-03" / "draft-pending"
+        server.write_json(run_dir / "record.json", {
+            "id": "draft-pending", "market": "a-share", "analysis_type": "discipline-draft", "status": "running",
+            "created_at": "2026-08-03 12:00:00 CST", "instrument_key": "a-share:601939",
+            "discipline_draft_requested": True, "status_detail": "正在生成候选纪律",
+        })
+
+        detail = server.instrument_detail(self.paths, "a-share", "601939")
+
+        self.assertEqual(detail["discipline"]["pending"]["id"], "draft-pending")
+        self.assertEqual(detail["discipline"]["pending"]["status"], "running")
+
+    def test_apply_adopts_only_valid_target_bound_draft_and_keeps_source_version(self):
+        self.create_draft_run()
+
+        adopted = server.apply_discipline_draft(self.paths, "a-share", "601939", "draft-001")
+        portfolio = server.read_json(self.paths["portfolios"] / "a-share.yaml", {})
+        position = portfolio["positions"][0]
+
+        self.assertIn("收盘确认", adopted["intraday_plan"])
+        self.assertEqual(position["intraday_plan"], adopted["intraday_plan"])
+        self.assertEqual(position["intraday_plan_versions"][-1]["source"], {"kind": "discipline-draft", "analysis_id": "draft-001"})
+
+    def test_prompt_requires_draft_file_and_never_auto_writes_portfolio(self):
+        run_dir = self.paths["analyses"] / "2026-08-03" / "draft-001"
+        prompt = server.create_prompt({
+            "id": "draft-001", "market": "a-share", "analysis_type": "discipline-draft",
+            "target": "601939 / 建设银行", "instrument_key": "a-share:601939", "notes": "",
+        }, run_dir / "context.json")
+        command = server.codex_command("codex", self.paths["root"], run_dir / "summary.md", prompt, "discipline-draft")
+
+        self.assertIn("$investment-checklist", prompt)
+        self.assertIn("discipline-draft.json", prompt)
+        self.assertIn("不得修改、覆盖或将任何候选内容写回 portfolio", prompt)
+        self.assertIn("workspace-write", command)
+        self.assertIn('web_search="live"', command)
+
+    def test_manual_version_append_keeps_existing_draft_history(self):
+        position = {"intraday_plan": "旧纪律"}
+        server.append_plan_version(position, "旧纪律", {"kind": "discipline-draft", "analysis_id": "draft-001"})
+        server.append_plan_version(position, "手动修订", {"kind": "manual"})
+
+        self.assertEqual(len(position["intraday_plan_versions"]), 2)
+        self.assertEqual(position["intraday_plan_versions"][-1]["content"], "手动修订")
+        self.assertEqual(position["intraday_plan_versions"][-1]["source"], {"kind": "manual"})
+
+
+if __name__ == "__main__":
+    unittest.main()

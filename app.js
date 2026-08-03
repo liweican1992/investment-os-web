@@ -6,7 +6,7 @@ if (window.location.protocol === "file:") {
 
 const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
-const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究" };
+const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "纪律草案" };
 const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
 const executionStatusLabel = { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", timed_out: "已超时", blocked: "待处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
@@ -776,6 +776,38 @@ function instrumentStatusLabel(status) {
   return ({ held: "真实持有", watching: "观察中", historical: "历史记录" })[status] || status;
 }
 
+function renderDisciplinePanel(data) {
+  const instrument = data.instrument || {};
+  const discipline = data.discipline || {};
+  const active = String(discipline.active_plan || "").trim();
+  const versions = Array.isArray(discipline.versions) ? discipline.versions : [];
+  const drafts = Array.isArray(discipline.drafts) ? discipline.drafts : [];
+  const draft = drafts.find((item) => !item.invalid) || null;
+  const pending = discipline.pending || null;
+  if (!data.position) {
+    return `<section class="discipline-panel unsupported"><div><p class="kicker">CURRENT DISCIPLINE</p><h2>观察条件仍由观察池维护</h2><p>首版仅为真实持仓生成盘中纪律草案；观察标的请继续维护“首笔／触发条件”和“暂停／重审条件”。</p></div></section>`;
+  }
+  const activeSource = versions.length ? versions[versions.length - 1].source : null;
+  const activeMeta = activeSource?.kind === "discipline-draft" ? `来自纪律草案 ${escapeHtml(activeSource.analysis_id || "—")}` : active ? "手动维护；修改会留下版本记录" : "尚未采用任何纪律";
+  const current = `<article class="discipline-current"><p class="kicker">CURRENT DISCIPLINE</p><h2>当前已确认纪律</h2><p class="discipline-plan ${active ? "configured" : "missing"}">${escapeHtml(active || "尚未设置。盘中分析会如实提示缺口，不从价格自动反推动作。")}</p><small>${activeMeta} · 共 ${versions.length} 个版本</small></article>`;
+  if (!discipline.can_generate) {
+    return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT</p><h2>ETF 暂不自动生成</h2><p>请在组合页手动维护盘中纪律；后续将扩展 ETF 的跟踪指数和基金规则模板。</p></article></section>`;
+  }
+  if (!draft) {
+    if (pending) {
+      const pendingLabel = pending.status === "running" ? "正在生成纪律草案" : "纪律草案正在排队";
+      return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT · ${escapeHtml(pending.status || "queued").toUpperCase()}</p><h2>${pendingLabel}</h2><p>${escapeHtml(pending.status_detail || "本机 Codex 正在依据冻结行情和公开资料生成候选纪律；完成后会显示在这里。")}</p><small>任务 ${escapeHtml(pending.id || "—")} · 生成期间不会修改当前纪律。</small></article></section>`;
+    }
+    return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT</p><h2>还没有纪律草案</h2><p>系统会刷新并冻结当前行情，再由本机 Codex 基于公开资料提出候选纪律；生成完成前不会修改当前规则。</p><button class="primary-button" id="start-discipline-draft">生成纪律草案 →</button></article></section>`;
+  }
+  const adopted = active && activeSource?.kind === "discipline-draft" && activeSource.analysis_id === draft.analysis_id;
+  const rationale = (draft.rationale || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  const validation = (draft.next_validation || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  const gaps = (draft.data_gaps || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  const report = draft.has_archived_report ? `<a class="outline-button" href="/reports/${encodeURIComponent(draft.analysis_id)}" target="_blank" rel="noopener">查看草案报告 ↗</a>` : "";
+  return `<section class="discipline-panel">${current}<article class="discipline-draft-state ready"><div class="discipline-draft-head"><div><p class="kicker">MODEL DRAFT · ${adopted ? "ADOPTED" : "PENDING REVIEW"}</p><h2>${adopted ? "当前纪律已采用此草案" : "候选纪律，等待你确认"}</h2></div><span>${escapeHtml(draft.generated_at || "—")}</span></div><p class="discipline-plan proposed">${escapeHtml(draft.proposed_intraday_plan)}</p><div class="discipline-evidence"><div><b>生成依据</b><ul>${rationale}</ul></div><div><b>下一验证</b><ul>${validation}</ul></div>${gaps ? `<div><b>资料缺口</b><ul>${gaps}</ul></div>` : ""}</div><small>来源：${escapeHtml((draft.source_refs || []).join(" · "))}</small><div class="discipline-actions">${report}${adopted ? `<button class="outline-button" id="start-discipline-draft">生成新版草案</button>` : `<><button class="outline-button" id="start-discipline-draft">重新生成</button><button class="primary-button" id="apply-discipline-draft" data-discipline-draft="${escapeHtml(draft.analysis_id)}">采用这份草案</button></>`}</div></article></section>`;
+}
+
 function renderInstrumentProfile() {
   const root = $("#instrument-profile");
   const data = state.instrument;
@@ -796,6 +828,7 @@ function renderInstrumentProfile() {
   const holding = data.position
     ? `<section class="dossier-fact"><p class="kicker">POSITION FACT</p><h2>真实持仓</h2><dl><div><dt>数量</dt><dd>${quoteNumber(data.position.quantity, 4)}</dd></div><div><dt>成本</dt><dd>${currency}${quoteNumber(data.position.cost, 3)}</dd></div><div><dt>市值</dt><dd>${currency}${quoteNumber(data.position.market_value, 2)}</dd></div></dl></section>`
     : `<section class="dossier-fact watch"><p class="kicker">WATCH CONDITIONS</p><h2>观察条件</h2><dl><div><dt>研究假设</dt><dd>${escapeHtml(data.watch?.thesis || "未填写")}</dd></div><div><dt>首笔条件</dt><dd>${escapeHtml(data.watch?.entry_condition || "未填写")}</dd></div><div><dt>暂停/重审</dt><dd>${escapeHtml(data.watch?.pause_condition || "未填写")}</dd></div></dl></section>`;
+  const disciplinePanel = renderDisciplinePanel(data);
   const radar = profile && instrument.radar_supported
     ? `<section class="radar-section"><div class="section-heading compact"><div><p class="kicker">RESEARCH RADAR</p><h2>研究视角，而非投资评分</h2><p class="muted-copy">缓存：${escapeHtml(profile.as_of)} · 来源任务：${escapeHtml(profile.analysis_id)}${stale ? " · 已超过建议 30 天更新周期" : ""}</p></div></div><div class="radar-layout"><div>${profileRadarSvg(profile.dimensions || [])}<p class="radar-note">“研究置信度”只表示资料与来源充分度，不代表上涨概率。</p></div><div class="radar-evidence">${(profile.dimensions || []).map((item) => `<article><div><b>${escapeHtml(item.label)}</b><strong>${quoteNumber(item.score, 0)}</strong><span class="data-status ${escapeHtml(item.data_status)}">${escapeHtml(item.data_status === "verified" ? "已核验" : item.data_status === "partial" ? "部分核验" : "资料缺口")}</span></div><p>${escapeHtml((item.evidence || []).join("；"))}</p><small>来源：${escapeHtml((item.source_refs || []).join(" · "))}</small></article>`).join("")}</div></div><div class="profile-summary"><b>研究摘要</b><p>${escapeHtml(profile.summary)}</p><div><span>主要风险：${escapeHtml((profile.key_risks || []).join("；") || "未结构化")}</span><span>下一验证：${escapeHtml((profile.next_validation || []).join("；") || "未结构化")}</span></div></div></section>`
     : `<section class="profile-empty"><p class="kicker">RESEARCH RADAR</p><h2>${instrument.radar_supported ? "尚无可用的研究雷达" : "此标的暂不显示股票雷达"}</h2><p>${instrument.radar_supported ? escapeHtml(data.profile_error || "档案页不会从旧报告正文猜测分数。点击“生成完整研究”并确认后，系统才会用一次本机 Codex 研究产出可追溯缓存。") : "第一版只支持股票雷达，ETF 的研究报告、行情与历史关联仍可从工作台查看。"}</p></section>`;
@@ -807,10 +840,12 @@ function renderInstrumentProfile() {
     return `<article class="instrument-analysis-row" data-analysis-history-type="${escapeHtml(item.analysis_type || "other")}" data-analysis-history-association="${escapeHtml(item.association || "unknown")}"><button data-open-instrument-analysis="${escapeHtml(item.id)}"><div class="analysis-history-row-top"><span class="association-badge ${escapeHtml(item.association || "unknown")}">${escapeHtml(item.association_label || "关联任务")}</span><span class="analysis-history-time">${escapeHtml(item.created_at || "—")}</span></div><b>${escapeHtml(analysisLabel[item.analysis_type] || item.analysis_type || "分析")}${mode ? ` · ${escapeHtml(mode)}` : ""}</b><span class="analysis-history-meta">${escapeHtml(statusLabel[item.status] || item.status || "—")}</span><small>${escapeHtml(detail)}</small></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</article>`;
   }).join("") : `<p class="empty-state compact">尚无关联分析任务。后续研究、晨报或复盘冻结该标的时会自动出现在这里。</p>`;
   const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按冻结输入关联；“目标研究”是直接研究该标的，“结构化提及”来自报告索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">单股深度研究</option><option value="morning">晨报</option><option value="intraday">盘中分析</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">结构化提及</option><option value="position">冻结持仓</option><option value="watchlist">冻结观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
-  root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article></section>${analysisHistory}`;
+  root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${disciplinePanel}${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article></section>${analysisHistory}`;
   $("#back-to-portfolio")?.addEventListener("click", () => showView("portfolio"));
   $("#refresh-instrument-quote")?.addEventListener("click", () => void refreshInstrumentQuote());
   $("#start-instrument-research")?.addEventListener("click", () => void startInstrumentResearch());
+  $("#start-discipline-draft")?.addEventListener("click", () => void startDisciplineDraft());
+  $("#apply-discipline-draft")?.addEventListener("click", (event) => void applyDisciplineDraft(event.currentTarget.dataset.disciplineDraft));
   root.querySelectorAll("[data-open-instrument-analysis]").forEach((button) => button.addEventListener("click", () => {
     state.selectedAnalysis = button.dataset.openInstrumentAnalysis;
     showView("history");
@@ -875,6 +910,43 @@ async function startInstrumentResearch() {
     if (result.record?.id) state.selectedAnalysis = result.record.id;
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "生成完整研究 →"; }
+    toast(error.message);
+  }
+}
+
+async function startDisciplineDraft() {
+  const instrument = state.instrument?.instrument;
+  if (!instrument) return;
+  const confirmed = window.confirm(`确认使用本机 Codex 为 ${instrument.name}（${instrument.symbol}）生成候选盘中纪律吗？\n\n系统会刷新并冻结当前行情，联网核验公开资料后创建一份可追溯草案。生成过程不会修改当前持仓纪律、成本或交易流水。`);
+  if (!confirmed) return;
+  const button = $("#start-discipline-draft");
+  if (button) { button.disabled = true; button.textContent = "正在创建草案…"; }
+  try {
+    const result = await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
+    toast("纪律草案已创建；完成后回到此档案审阅并决定是否采用");
+    await loadAll();
+    await openInstrument(instrument.market, instrument.symbol);
+    if (result.record?.id) state.selectedAnalysis = result.record.id;
+  } catch (error) {
+    if (button) { button.disabled = false; button.textContent = "生成纪律草案 →"; }
+    toast(error.message);
+  }
+}
+
+async function applyDisciplineDraft(analysisId) {
+  const instrument = state.instrument?.instrument;
+  if (!instrument || !analysisId) return;
+  const confirmed = window.confirm("确认采用这份候选纪律吗？\n\n采用后会写入当前持仓的盘中纪律，并保留来源任务与版本记录；它不会改变数量、成本或交易流水。");
+  if (!confirmed) return;
+  const button = $("#apply-discipline-draft");
+  if (button) { button.disabled = true; button.textContent = "正在采用…"; }
+  try {
+    await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts/${encodeURIComponent(analysisId)}/apply`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
+    toast("已采用候选纪律；后续盘中分析会冻结这一已确认版本");
+    await loadAll();
+    await openInstrument(instrument.market, instrument.symbol);
+  } catch (error) {
+    if (button) { button.disabled = false; button.textContent = "采用这份草案"; }
     toast(error.message);
   }
 }
