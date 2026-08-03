@@ -45,6 +45,12 @@ Python 本地服务（server.py）
 
 未来云端执行器应在租户限定的任务目录内沿用这一顺序：刷新适配器 → 冻结输入 → 隔离运行 `$investment-os-intraday-analysis` → 归档允许输出。实时推送、自动盯盘和交易执行不属于 IA-01。
 
+### 收盘时段路由保护（IA-02）
+
+`market_session_state` 是服务端的纯函数，使用 `Asia/Shanghai` 与 `America/New_York`（含夏令时）给预检返回常规交易时段提示。它不是交易所假期日历，周末/非时段只给出提示；行情是否实际更新仍由市场适配器决定。A 股交易日 15:00 后的 `intraday` 预检返回 `requires_intraday_confirmation=true` 和 `recommended_analysis_type=close-review`；服务端只在 `after_close_confirmed=true` 时允许继续创建盘中任务，防止绕过网页静默误路由。
+
+美股交易日 16:00 后返回 `post-close`，但没有替代任务类型：仍按 `intraday` 创建盘后异动分析。前端可以将 A 股任务重定向到现有收盘复盘，或将美股提示展示在预检中；两者都不生成中间任务或改写原始事实。
+
 ## 3. 数据域与不可变性
 
 | 数据域 | 位置 | 可变性 | 责任 |

@@ -542,7 +542,8 @@ function preflightFacts(preflight) {
   const detailsLabel = preflight.live_market_research ? "查看网页已保存行情（仅供界面参考，不会冻结）" : preflight.quotes_refreshed ? "查看刚刚获取、将被冻结的行情明细" : preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再刷新）" : "查看将被冻结的行情明细";
   const detailState = preflight.live_market_research ? " · 晨报将自行联网获取并留痕" : preflight.quotes_refreshed ? " · 确认后不再重复抓取" : preflight.refresh_before_freeze ? " · 最终冻结前将重新抓取" : "";
   const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(quote?.provider || "—")} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${detailState}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
-  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
+  const sessionNotice = preflight.market_session?.notice ? `<p class="preflight-session-note">${escapeHtml(preflight.market_session.notice)}</p>` : "";
+  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${sessionNotice}${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
 }
 
 function showPreflight(payload, preflight) {
@@ -569,6 +570,29 @@ async function refreshPreflightQuotes(payload) {
   }
 }
 
+async function loadAnalysisPreflight(payload, refreshQuotes) {
+  const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes }) });
+  if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
+  showPreflight(payload, preflight);
+}
+
+function showIntradaySessionChoice(payload, preflight) {
+  const notice = escapeHtml(preflight.market_session?.notice || "A 股常规交易已收盘；建议使用收盘复盘。");
+  openModal(`<div class="modal-head"><p class="kicker">MARKET SESSION</p><h2>A 股已收盘</h2><p>${notice}</p></div><p class="modal-footnote">收盘复盘会刷新并冻结收盘行情，再按真实交易流水、持仓纪律和下一交易日验证项完成复核。若仍选择盘中分析，任务只按异动核验逻辑归档，不会替代收盘复盘。</p><div class="modal-actions"><button id="continue-intraday" class="outline-button">仍按盘中分析</button><button id="switch-to-close-review" class="primary-button">切换至收盘复盘</button></div>`);
+  $("#continue-intraday").addEventListener("click", () => {
+    payload.after_close_confirmed = true;
+    closeModal();
+    void loadAnalysisPreflight(payload, true).catch((error) => toast(error.message));
+  });
+  $("#switch-to-close-review").addEventListener("click", () => {
+    $("#analysis-type").value = "close-review";
+    updateAnalysisForm();
+    const closeReviewPayload = { ...payload, analysis_type: "close-review", network_supplement: false, after_close_confirmed: false };
+    closeModal();
+    void loadAnalysisPreflight(closeReviewPayload, true).catch((error) => toast(error.message));
+  });
+}
+
 async function startAnalysis(event) {
   event.preventDefault();
   const submit = event.currentTarget.querySelector('button[type="submit"]');
@@ -576,11 +600,16 @@ async function startAnalysis(event) {
     const analysisType = $("#analysis-type").value;
     const isResearch = analysisType === "research";
     const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "", research_mode: isResearch ? $("#research-mode").value : "", network_supplement: analysisType === "close-review" && $("#close-review-network").checked };
+    if (analysisType === "intraday") {
+      const sessionPreflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify(payload) });
+      if (sessionPreflight.market_session?.requires_intraday_confirmation) {
+        showIntradaySessionChoice(payload, sessionPreflight);
+        return;
+      }
+    }
     const refreshQuotes = isResearch || analysisType === "intraday" || (payload.market === "a-share" && analysisType === "close-review");
     if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : analysisType === "intraday" ? "正在获取最新盘中行情…" : "正在获取最新收盘行情…"; }
-    const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes }) });
-    if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
-    showPreflight(payload, preflight);
+    await loadAnalysisPreflight(payload, refreshQuotes);
   } catch (error) { toast(error.message); }
   finally { submit.disabled = false; updateAnalysisForm(); }
 }

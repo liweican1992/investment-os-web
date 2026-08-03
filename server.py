@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 
 APP_ROOT = Path(__file__).resolve().parent
@@ -86,6 +87,55 @@ def now() -> str:
 
 def today() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
+def market_session_state(market: str, at: datetime | None = None) -> dict[str, Any]:
+    """Return a regular-session hint, not an exchange holiday calendar."""
+    configurations = {
+        "a-share": {
+            "timezone": "Asia/Shanghai",
+            "sessions": ((9 * 60 + 30, 11 * 60 + 30), (13 * 60, 15 * 60)),
+            "label": "A 股",
+        },
+        "us": {
+            "timezone": "America/New_York",
+            "sessions": ((9 * 60 + 30, 16 * 60),),
+            "label": "美股",
+        },
+    }
+    config = configurations.get(market)
+    if not config:
+        raise ValueError("市场不支持")
+    timezone = ZoneInfo(str(config["timezone"]))
+    moment = (at or datetime.now(timezone)).astimezone(timezone)
+    minute_of_day = moment.hour * 60 + moment.minute
+    base = {
+        "market": market,
+        "timezone": str(config["timezone"]),
+        "as_of": moment.strftime("%Y-%m-%d %H:%M %Z"),
+        "phase": "off-hours",
+        "is_regular_session": False,
+        "recommended_analysis_type": None,
+        "requires_intraday_confirmation": False,
+        "notice": "",
+    }
+    if moment.weekday() >= 5:
+        return {**base, "phase": "non-trading-day", "notice": f"{config['label']}当前处于周末；实际开市状态仍以最新行情快照为准。"}
+    sessions = config["sessions"]
+    if any(start <= minute_of_day < end for start, end in sessions):
+        return {**base, "phase": "regular", "is_regular_session": True, "notice": f"{config['label']}处于常规交易时段。"}
+    close_minute = sessions[-1][1]
+    if minute_of_day >= close_minute:
+        if market == "a-share":
+            return {
+                **base,
+                "phase": "post-close",
+                "recommended_analysis_type": "close-review",
+                "requires_intraday_confirmation": True,
+                "notice": "A 股常规交易已收盘；建议切换为收盘复盘。",
+            }
+        return {**base, "phase": "post-close", "notice": "美股常规交易已收盘；本次仍按盘后异动分析执行。"}
+    return {**base, "notice": f"{config['label']}当前不在常规交易时段；实际开市状态仍以最新行情快照为准。"}
 
 
 def read_json(path: Path, fallback: Any) -> Any:
@@ -887,7 +937,7 @@ def load_research_bundle(paths: dict[str, Path], bundle_id: str) -> dict[str, An
     return read_json(matches[0], None) if len(matches) == 1 else None
 
 
-def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "", research_bundle_id: str = "", network_supplement: bool = False) -> dict[str, Any]:
+def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, target: str = "", research_mode: str = "", research_bundle_id: str = "", network_supplement: bool = False, after_close_confirmed: bool = False) -> dict[str, Any]:
     """Describe exactly what the next analysis will freeze without writing anything."""
     if market not in {"a-share", "us"} or analysis_type not in {"morning", "intraday", "close-review", "research"}:
         raise ValueError("任务类型或市场不支持")
@@ -901,10 +951,13 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
     data = get_market_data(paths, market)
     research_bundle = load_research_bundle(paths, research_bundle_id) if analysis_type == "research" and research_bundle_id else None
     refresh_before_freeze = analysis_type == "intraday" or (market == "a-share" and analysis_type == "close-review")
+    market_session = market_session_state(market)
     warnings: list[str] = []
     errors: list[str] = []
     if analysis_type == "research" and not target:
         errors.append(f"{mode['label'] if mode else '单股深度研究'}需要填写目标。")
+    if analysis_type == "intraday" and market_session["requires_intraday_confirmation"] and not after_close_confirmed:
+        errors.append("A 股常规交易已收盘；请选择收盘复盘，或显式确认仍按盘中分析继续。")
     if analysis_type == "research" and research_bundle:
         if research_bundle.get("market") != market or research_bundle.get("target") != target or research_bundle.get("research_mode") != mode_key:
             errors.append("研究数据包与当前市场、目标或研究方式不一致，请重新准备。")
@@ -964,6 +1017,8 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "preview": preview,
         "refresh_before_freeze": refresh_before_freeze,
         "live_market_research": analysis_type == "morning",
+        "market_session": market_session,
+        "after_close_confirmed": bool(after_close_confirmed),
         "duplicate": duplicate,
         "warnings": warnings,
         "errors": errors,
@@ -2422,6 +2477,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     research_mode,
                     research_bundle_id,
                     bool(body.get("network_supplement")),
+                    bool(body.get("after_close_confirmed")),
                 )
                 if refreshed:
                     preflight["quotes_refreshed"] = True
@@ -2437,7 +2493,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 research_mode = str(body.get("research_mode", ""))
                 research_bundle_id = str(body.get("research_bundle_id", ""))
                 network_supplement = bool(body.get("network_supplement"))
-                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode, research_bundle_id, network_supplement)
+                after_close_confirmed = bool(body.get("after_close_confirmed"))
+                preflight = analysis_preflight(self.paths, market, analysis_type, target, research_mode, research_bundle_id, network_supplement, after_close_confirmed)
                 if not preflight["can_start"]:
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
