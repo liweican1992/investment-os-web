@@ -584,7 +584,7 @@ async function reverseTransaction(id) {
   }
 }
 
-function preflightFacts(preflight) {
+function preflightFacts(preflight, analysisType) {
   const quote = preflight.quote_refresh;
   const refreshText = preflight.live_market_research
     ? "由晨报 Skill 联网获取；网页行情不冻结"
@@ -601,7 +601,7 @@ function preflightFacts(preflight) {
   const detailsLabel = preflight.live_market_research ? "查看网页已保存行情（仅供界面参考，不会冻结）" : preflight.quotes_refreshed ? "查看刚刚获取、将被冻结的行情明细" : preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再刷新）" : "查看将被冻结的行情明细";
   const detailState = preflight.live_market_research ? " · 晨报将自行联网获取并留痕" : preflight.quotes_refreshed ? " · 确认后不再重复抓取" : preflight.refresh_before_freeze ? " · 最终冻结前将重新抓取" : "";
   const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(quote?.provider || "—")} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${detailState}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
-  const sessionNotice = preflight.market_session?.notice ? `<p class="preflight-session-note">${escapeHtml(preflight.market_session.notice)}</p>` : "";
+  const sessionNotice = analysisType === "intraday" && preflight.market_session?.notice ? `<p class="preflight-session-note">${escapeHtml(preflight.market_session.notice)}</p>` : "";
   return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${sessionNotice}${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
 }
 
@@ -611,7 +611,7 @@ function showPreflight(payload, preflight) {
   const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
   const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
   const refreshButton = !["research", "morning"].includes(payload.analysis_type) && !preflight.quotes_refreshed ? `<button id="refresh-preflight-quotes" class="outline-button">刷新最新行情</button>` : "";
-  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button>${refreshButton}<button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
+  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight, payload.analysis_type)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button>${refreshButton}<button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
   $("#refresh-preflight-quotes")?.addEventListener("click", () => refreshPreflightQuotes(payload));
   $("#confirm-analysis")?.addEventListener("click", () => runAnalysis(payload));
 }
