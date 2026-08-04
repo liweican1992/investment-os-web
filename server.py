@@ -272,6 +272,19 @@ def same_origin(request_host: str, origin: str) -> bool:
     return origin_host == request_host_name and origin_port == request_port
 
 
+def validate_bind_host(host: str) -> str:
+    value = str(host).strip()
+    if value == "localhost":
+        return value
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        address = None
+    if address is not None and address.is_loopback:
+        return value
+    raise ValueError("本版本仅支持 127.0.0.1、localhost 和 ::1；公网/非回环服务属于 CLOUD-01，当前不支持")
+
+
 def validate_json_structure(value: Any, depth: int = 0) -> None:
     if isinstance(value, str):
         if len(value) > MAX_JSON_STRING_CHARS:
@@ -3646,6 +3659,10 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
+    try:
+        validate_bind_host(args.host)
+    except ValueError as exc:
+        parser.error(str(exc))
     workspace = args.workspace.expanduser().resolve()
     ensure_workspace(workspace)
     start_analysis_worker()

@@ -9,6 +9,7 @@ import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -220,6 +221,29 @@ class HttpSecurityTests(unittest.TestCase):
                     content_length=content_length,
                 )
                 self.assertEqual(status, 400)
+
+    def test_non_loopback_bind_is_rejected(self):
+        for host in ("127.0.0.1", "localhost", "::1"):
+            with self.subTest(host=host):
+                self.assertEqual(server.validate_bind_host(host), host)
+
+        for host in ("0.0.0.0", "::", "192.168.1.20", "8.8.8.8", "example.test"):
+            with self.subTest(host=host):
+                with self.assertRaisesRegex(ValueError, "CLOUD-01"):
+                    server.validate_bind_host(host)
+
+    def test_main_rejects_non_loopback_before_workspace_side_effects(self):
+        with patch.object(sys, "argv", ["server.py", "--host", "0.0.0.0", "--workspace", str(self.workspace / "must-not-exist")]), \
+             patch.object(server, "ensure_workspace") as ensure_workspace, \
+             patch.object(server, "start_analysis_worker") as start_worker, \
+             patch.object(server, "recover_pending_analyses") as recover:
+            with self.assertRaises(SystemExit) as raised:
+                server.main()
+
+        self.assertEqual(raised.exception.code, 2)
+        ensure_workspace.assert_not_called()
+        start_worker.assert_not_called()
+        recover.assert_not_called()
 
 
 if __name__ == "__main__":

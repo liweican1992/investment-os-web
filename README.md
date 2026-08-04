@@ -16,6 +16,12 @@ python3 server.py
 python3 server.py --workspace /absolute/path/to/InvestmentOS
 ```
 
+### 本地服务安全边界（SEC-01）
+
+v0.7.5 仅支持 `127.0.0.1`、`localhost` 和 `::1` 回环地址；服务启动前会拒绝 `0.0.0.0`、局域网/公网地址及其他主机名。浏览器应访问本机回环 URL；不要通过反向代理、端口转发或公开绑定把此进程暴露到网络。
+
+本版本不提供认证、租户隔离或云端就绪保证。未来的公网服务必须按 CLOUD-01/CLOUD-02 单独设计认证、租户工作区、隔离执行器和 secrets 边界，不能直接暴露本地进程。
+
 ## 快速安装与启动
 
 仓库内提供本地安装、环境检查和启动入口；详见 [docs/INSTALL.md](docs/INSTALL.md)。克隆仓库后运行：
