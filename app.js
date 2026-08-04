@@ -448,7 +448,7 @@ async function submitInstrumentSearch(event) {
     const market = form.dataset.market || state.market;
     const mode = form.dataset.mode || "watch";
     const result = await api(`/api/instruments/search?market=${encodeURIComponent(market)}&q=${encodeURIComponent(term)}`);
-    renderInstrumentResults(result.results || [], result.provider || "公开证券目录", mode, state.instrumentSearch || {});
+    renderInstrumentResults(result.results || [], `${result.provider || "公开证券目录"}${result.fallback ? ` · ${result.fallback}` : ""}`, mode, state.instrumentSearch || {});
   } catch (error) {
     $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty error">${escapeHtml(error.message)}。你仍可手动填写。</div>`;
   } finally {

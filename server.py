@@ -1762,22 +1762,14 @@ def intraday_action_context(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def search_a_share_instruments(query: str) -> list[dict[str, str]]:
-    """Search A-share codes and names through Eastmoney's public suggestion API.
-
-    OpenBB's equity-search endpoint currently targets SEC/Intrinio instruments,
-    so it is not a reliable A-share name directory.  This lookup is deliberately
-    read-only and returns only a small, selectable instrument identity.
-    """
+def search_a_share_eastmoney(query: str) -> list[dict[str, str]]:
+    """Search A-share stocks through Eastmoney's public suggestion API."""
     request = Request(
         "https://searchapi.eastmoney.com/api/suggest/get?"
         + urlencode({"input": query, "type": "14", "count": "10", "market": "1"}),
         headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
     )
-    try:
-        payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"A 股证券搜索暂时不可用：{exc}") from exc
+    payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
     rows = payload.get("QuotationCodeTable", {}).get("Data", [])
     results: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1801,6 +1793,60 @@ def search_a_share_instruments(query: str) -> list[dict[str, str]]:
             }
         )
     return results
+
+
+def search_a_share_tencent(query: str) -> list[dict[str, str]]:
+    """Fallback A-share/ETF lookup using Tencent's public suggestion endpoint."""
+    request = Request(
+        "https://smartbox.gtimg.cn/s3/?" + urlencode({"v": "2", "q": query, "t": "all"}),
+        headers={"Referer": "https://gu.qq.com/", "User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    raw = urlopen(request, timeout=10).read().decode("utf-8", errors="replace")
+    match = re.search(r'v_hint="([^"]*)"', raw)
+    if not match or not match.group(1):
+        return []
+    try:
+        hint = json.loads(f'"{match.group(1)}"')
+    except json.JSONDecodeError:
+        hint = match.group(1)
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in hint.split("^"):
+        fields = entry.split("~")
+        if len(fields) < 5:
+            continue
+        exchange, symbol, name, _, security_type = fields[:5]
+        if exchange.lower() not in {"sh", "sz", "bj"} or not re.fullmatch(r"\d{6}", symbol) or not name or symbol in seen:
+            continue
+        # Keep exchange-listed A-shares and ETFs, but do not present overseas
+        # lookalikes in an A-share search result.
+        if not (security_type.upper().startswith("GP-A") or "ETF" in security_type.upper()):
+            continue
+        seen.add(symbol)
+        results.append({
+            "symbol": symbol,
+            "name": name,
+            "exchange": "ETF" if "ETF" in security_type.upper() else "A 股",
+            "provider": "tencent",
+        })
+    return results
+
+
+def search_a_share_instruments(query: str) -> tuple[list[dict[str, str]], str, str]:
+    """Use Eastmoney first, then Tencent without exposing transport errors to UI."""
+    failures: list[str] = []
+    for provider, search in (("eastmoney", search_a_share_eastmoney), ("tencent", search_a_share_tencent)):
+        try:
+            results = search(query)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{provider}: {exc}")
+            continue
+        if results:
+            return results, provider, "" if not failures else "已从东方财富降级至腾讯公开证券目录"
+    if failures:
+        detail = "网络连接被拒绝（常见于代理、防火墙或公司网络限制）" if any("Errno 61" in item or "Connection refused" in item for item in failures) else "外部证券目录暂时不可用"
+        raise ValueError(f"A 股证券目录暂时无法连接：{detail}。请检查网络或代理设置，也可先使用“手动填写”。")
+    return [], "eastmoney/tencent", ""
 
 
 def search_us_instruments(query: str) -> list[dict[str, str]]:
@@ -1843,7 +1889,8 @@ def search_instruments(market: str, query: str) -> dict[str, Any]:
     if len(query) > 64:
         raise ValueError("搜索内容不能超过 64 个字符")
     if market == "a-share":
-        return {"market": market, "provider": "eastmoney", "results": search_a_share_instruments(query)}
+        results, provider, fallback = search_a_share_instruments(query)
+        return {"market": market, "provider": provider, "fallback": fallback, "results": results}
     return {"market": market, "provider": "yahoo-finance", "results": search_us_instruments(query)}
 
 

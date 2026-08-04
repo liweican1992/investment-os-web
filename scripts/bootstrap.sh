@@ -4,7 +4,7 @@
 set -eu
 
 REPO_URL=${INVESTMENT_OS_REPO_URL:-https://github.com/liweican1992/investment-os-web.git}
-REF=${INVESTMENT_OS_REF:-v0.7.2}
+REF=${INVESTMENT_OS_REF:-v0.7.3}
 APP_DIR=${INVESTMENT_OS_APP_DIR:-"$HOME/Applications/InvestmentOS"}
 
 while [ "$#" -gt 0 ]; do
