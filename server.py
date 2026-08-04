@@ -9,6 +9,7 @@ portable without requiring PyYAML on a new Codex installation.
 from __future__ import annotations
 
 import argparse
+import copy
 from html import escape
 import ipaddress
 import json
@@ -45,6 +46,22 @@ MAX_REQUEST_BODY_BYTES = 1024 * 1024
 MAX_JSON_DEPTH = 12
 MAX_JSON_STRING_CHARS = 64 * 1024
 MAX_JSON_COLLECTION_ITEMS = 10_000
+REPLAYABLE_ANALYSIS_FIELDS = (
+    "market",
+    "analysis_type",
+    "research_mode",
+    "research_mode_label",
+    "research_bundle_id",
+    "network_supplement",
+    "execution_profile",
+    "target",
+    "notes",
+    "instrument_key",
+    "profile_requested",
+    "discipline_draft_requested",
+    "generator_preferences",
+)
+REPLAY_RELATION_FIELDS = {"retry_of", "regenerated_from"}
 
 
 class ForbiddenOriginError(ValueError):
@@ -270,6 +287,25 @@ def validate_json_structure(value: Any, depth: int = 0) -> None:
             if isinstance(key, str) and len(key) > MAX_JSON_STRING_CHARS:
                 raise ValueError("JSON 字符串长度超过限制")
             validate_json_structure(item, depth + 1)
+
+
+def replay_analysis_record(source_record: dict[str, Any], run_id: str, relation: str, source_id: str) -> dict[str, Any]:
+    if relation not in REPLAY_RELATION_FIELDS:
+        raise ValueError("分析重放关系不正确")
+    replay = {
+        field: copy.deepcopy(source_record[field])
+        for field in REPLAYABLE_ANALYSIS_FIELDS
+        if field in source_record
+    }
+    profile = replay.get("execution_profile")
+    if not isinstance(profile, dict) or not profile:
+        replay["execution_profile"] = execution_profile(
+            str(source_record.get("analysis_type", "")),
+            bool(source_record.get("network_supplement")),
+        )
+    replay["id"] = run_id
+    replay[relation] = source_id
+    return replay
 
 
 def openbb_service_config(paths: dict[str, Path]) -> dict[str, Any]:
@@ -3367,16 +3403,13 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 run_id = uuid.uuid4().hex[:12]
                 run_dir = self.paths["analyses"] / today() / run_id
                 run_dir.mkdir(parents=True, exist_ok=False)
-                record = {
-                    **{key: source_record.get(key, "") for key in ("market", "analysis_type", "research_mode", "research_mode_label", "research_bundle_id", "target", "notes")},
-                    "id": run_id,
+                record = replay_analysis_record(source_record, run_id, "regenerated_from", analysis_id)
+                record.update({
                     "created_at": now(),
                     "queued_at": now(),
                     "status": "queued",
                     "status_detail": f"正在使用 {analysis_id} 的冻结输入重生成完整报告，等待本机 Codex 执行。",
-                    "regenerated_from": analysis_id,
-                    "execution_profile": execution_profile(str(source_record.get("analysis_type", ""))),
-                }
+                })
                 regenerate_context = {**source_context, "request": record, "regenerated_at": now(), "source_run_id": analysis_id}
                 source_record["regenerated_by"] = run_id
                 with WRITE_LOCK:
@@ -3403,17 +3436,14 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 run_id = uuid.uuid4().hex[:12]
                 run_dir = self.paths["analyses"] / today() / run_id
                 run_dir.mkdir(parents=True, exist_ok=False)
-                record = {
-                    **{key: source_record.get(key, "") for key in ("market", "analysis_type", "research_mode", "research_mode_label", "research_bundle_id", "target", "notes")},
-                    "id": run_id,
+                record = replay_analysis_record(source_record, run_id, "retry_of", analysis_id)
+                record.update({
                     "created_at": now(),
                     "queued_at": now(),
                     "status": "queued",
                     "status_detail": f"正在使用 {analysis_id} 的冻结输入重试，等待本机 Codex 执行。",
-                    "retry_of": analysis_id,
                     "retry_count": retry_count + 1,
-                "execution_profile": execution_profile(str(source_record.get("analysis_type", ""))),
-                }
+                })
                 retry_context = {**source_context, "request": record, "retried_at": now(), "source_run_id": analysis_id}
                 source_record["retry_count"] = retry_count + 1
                 source_record["retried_by"] = run_id
