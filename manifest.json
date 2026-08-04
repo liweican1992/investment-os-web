@@ -1,6 +1,6 @@
 {
   "schema": "investment-os/distribution-v1",
-  "app_version": "0.7.5",
+  "app_version": "0.7.6",
   "workspace_schema": "investment-os/workspace-v1",
   "entry_points": {
     "bootstrap": "scripts/bootstrap.sh",
