@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from html import escape
+import ipaddress
 import json
 import os
 import queue
@@ -40,6 +41,20 @@ PUBLIC_ASSETS = {
     "/report-links.css": (APP_ROOT / "report-links.css", "text/css; charset=utf-8"),
     "/market-snapshot.css": (APP_ROOT / "market-snapshot.css", "text/css; charset=utf-8"),
 }
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+MAX_JSON_DEPTH = 12
+MAX_JSON_STRING_CHARS = 64 * 1024
+MAX_JSON_COLLECTION_ITEMS = 10_000
+
+
+class ForbiddenOriginError(ValueError):
+    """Raised before a browser-originated mutation can touch request data."""
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised before reading a body whose declared size exceeds the limit."""
+
+
 WRITE_LOCK = threading.RLock()
 ANALYSIS_QUEUE: queue.Queue[tuple[dict[str, Path], Path]] = queue.Queue()
 ANALYSIS_WORKER_STARTED = False
@@ -201,6 +216,60 @@ def create_http_server(workspace: Path, host: str, port: int) -> ThreadingHTTPSe
     )
     http_server.paths = workspace_paths(workspace)  # type: ignore[attr-defined]
     return http_server
+
+
+def normalized_host(value: str, default_port: int | None = None) -> tuple[str, int | None]:
+    if not value or "," in value:
+        raise ValueError("主机格式不正确")
+    parsed = urlparse(f"//{value}")
+    if parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError("主机格式不正确")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("主机格式不正确")
+    try:
+        hostname = ipaddress.ip_address(hostname).compressed
+    except ValueError:
+        hostname = hostname.lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("主机端口格式不正确") from exc
+    return hostname, default_port if port is None else port
+
+
+def same_origin(request_host: str, origin: str) -> bool:
+    if origin == "null":
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
+        return False
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        return False
+    scheme_port = 80 if parsed.scheme == "http" else 443
+    try:
+        origin_host, origin_port = normalized_host(parsed.netloc, scheme_port)
+        request_host_name, request_port = normalized_host(request_host, scheme_port)
+    except ValueError:
+        return False
+    return origin_host == request_host_name and origin_port == request_port
+
+
+def validate_json_structure(value: Any, depth: int = 0) -> None:
+    if isinstance(value, str):
+        if len(value) > MAX_JSON_STRING_CHARS:
+            raise ValueError("JSON 字符串长度超过限制")
+        return
+    if isinstance(value, (list, dict)):
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError("JSON 嵌套层级超过限制")
+        if len(value) > MAX_JSON_COLLECTION_ITEMS:
+            raise ValueError("JSON 集合项目数超过限制")
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        for key, item in items:
+            if isinstance(key, str) and len(key) > MAX_JSON_STRING_CHARS:
+                raise ValueError("JSON 字符串长度超过限制")
+            validate_json_structure(item, depth + 1)
 
 
 def openbb_service_config(paths: dict[str, Path]) -> dict[str, Any]:
@@ -2852,12 +2921,36 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         page = f"<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} · Investment OS</title><style>{style}</style><main><header>{back_link}<h1>归档分析报告</h1></header><article class=\"markdown-body\">{article}</article></main></html>"
         self.send_html(page)
 
+    def require_same_origin(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and not same_origin(self.headers.get("Host", ""), origin):
+            raise ForbiddenOriginError("请求来源不是本地同源地址")
+
     def read_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or not re.fullmatch(r"\d+", raw_length.strip()):
+            raise ValueError("Content-Length 必须是非负整数")
+        length = int(raw_length)
+        if length > MAX_REQUEST_BODY_BYTES:
+            raise PayloadTooLargeError("请求体超过 1 MiB 限制")
         raw = self.rfile.read(length)
-        data = json.loads(raw.decode("utf-8")) if raw else {}
+        if len(raw) != length:
+            raise ValueError("请求体长度不完整")
+        if not raw:
+            return {}
+        if self.headers.get_content_type().lower() != "application/json":
+            raise ValueError("请求体必须是 application/json")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("请求体必须使用 UTF-8") from exc
+        try:
+            data = json.loads(text, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("JSON 数值格式不正确")))
+        except json.JSONDecodeError as exc:
+            raise ValueError("JSON 格式不正确") from exc
         if not isinstance(data, dict):
             raise ValueError("Request body must be an object")
+        validate_json_structure(data)
         return data
 
     def do_GET(self) -> None:  # noqa: N802
@@ -2976,6 +3069,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         try:
+            self.require_same_origin()
             body = self.read_body()
             if self.path == "/api/market":
                 market = body.get("market")
@@ -3425,12 +3519,31 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "record": record, "quote_refresh": quote_refresh}, HTTPStatus.ACCEPTED)
                 return
             self.send_json({"error": "未知接口"}, HTTPStatus.NOT_FOUND)
+        except ForbiddenOriginError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
+        except PayloadTooLargeError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         except (ValueError, json.JSONDecodeError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except FileExistsError:
             self.send_json({"error": "任务标识冲突，请重试"}, HTTPStatus.CONFLICT)
 
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        try:
+            self.require_same_origin()
+        except ForbiddenOriginError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_DELETE(self) -> None:  # noqa: N802
+        try:
+            self.require_same_origin()
+        except ForbiddenOriginError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
+            return
         parsed = urlparse(self.path)
         transaction_prefix = "/api/transactions/"
         if parsed.path.startswith(transaction_prefix) and parsed.path.count("/") == 3:

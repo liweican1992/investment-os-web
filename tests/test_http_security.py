@@ -1,8 +1,11 @@
 import json
+from http.client import HTTPConnection
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -37,13 +40,49 @@ class HttpSecurityTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["status"], "ok")
 
-    def request(self, path, method="GET"):
-        request = Request(f"{self.base_url}{path}", method=method)
+    def request(self, path, method="GET", headers=None, data=None):
+        request = Request(f"{self.base_url}{path}", method=method, headers=headers or {}, data=data)
         try:
             with urlopen(request, timeout=5) as response:
                 return response.status, response.headers, response.read()
         except HTTPError as error:
             return error.code, error.headers, error.read()
+
+    def json_request(self, path, payload, origin=None):
+        headers = {"Content-Type": "application/json"}
+        if origin is not None:
+            headers["Origin"] = origin
+        return self.request(path, method="POST", headers=headers, data=json.dumps(payload).encode("utf-8"))
+
+    def raw_request(self, path, method="POST", headers=None, body=b"", content_length="auto"):
+        connection_host, connection_port = self.http_server.server_address[:2]
+        connection = HTTPConnection(connection_host, connection_port, timeout=2)
+        request_headers = dict(headers or {})
+        request_headers.setdefault("Host", f"{connection_host}:{connection_port}")
+        if content_length == "auto":
+            request_headers.setdefault("Content-Length", str(len(body)))
+        elif content_length is not None:
+            request_headers["Content-Length"] = str(content_length)
+        try:
+            connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            for name, value in request_headers.items():
+                connection.putheader(name, value)
+            connection.endheaders()
+            if body:
+                connection.send(body)
+            if connection.sock is not None:
+                connection.sock.shutdown(socket.SHUT_WR)
+            response = connection.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            connection.close()
+
+    def workspace_snapshot(self):
+        snapshot = {}
+        for path in self.workspace.rglob("*"):
+            relative = str(path.relative_to(self.workspace))
+            snapshot[relative] = path.read_bytes() if path.is_file() else None
+        return snapshot
 
     def test_public_assets_are_allowlisted(self):
         expected_types = {
@@ -84,6 +123,103 @@ class HttpSecurityTests(unittest.TestCase):
         status, _, body = self.request("/server.py", method="HEAD")
         self.assertEqual(status, 404)
         self.assertEqual(body, b"")
+
+    def test_same_origin_post_reaches_normal_validation(self):
+        status, _, body = self.json_request(
+            "/api/analysis-preflight",
+            {"market": "a-share", "analysis_type": "morning"},
+            origin=self.base_url,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"can_start", body)
+
+    def test_foreign_origin_cannot_mutate_workspace(self):
+        before = self.workspace_snapshot()
+        status, _, _ = self.json_request(
+            "/api/market",
+            {"market": "a-share", "positions": [], "watchlist": []},
+            origin="http://foreign.example",
+        )
+        after = self.workspace_snapshot()
+
+        self.assertEqual(status, 403)
+        self.assertEqual(after, before)
+
+    def test_null_and_malformed_origins_are_rejected(self):
+        for origin in ("null", "not-an-origin", "http://foreign.example/path"):
+            with self.subTest(origin=origin):
+                status, _, _ = self.json_request(
+                    "/api/analysis-preflight",
+                    {"market": "a-share", "analysis_type": "morning"},
+                    origin=origin,
+                )
+                self.assertEqual(status, 403)
+
+    def test_missing_origin_remains_available_to_local_api_clients(self):
+        status, _, body = self.json_request(
+            "/api/analysis-preflight",
+            {"market": "a-share", "analysis_type": "morning"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"can_start", body)
+
+    def test_options_from_foreign_origin_is_rejected_without_permissive_cors(self):
+        status, headers, _ = self.request(
+            "/api/analysis-preflight",
+            method="OPTIONS",
+            headers={"Origin": "http://foreign.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    def test_foreign_origin_delete_is_rejected_before_workspace_access(self):
+        before = self.workspace_snapshot()
+        status, _, _ = self.request(
+            "/api/analyses/missing-run",
+            method="DELETE",
+            headers={"Origin": "http://foreign.example"},
+        )
+        after = self.workspace_snapshot()
+
+        self.assertEqual(status, 403)
+        self.assertEqual(after, before)
+
+    def test_oversized_body_is_rejected_before_read(self):
+        started = time.monotonic()
+        status, _, _ = self.raw_request(
+            "/api/analysis-preflight",
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+            content_length=1_048_577,
+        )
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(status, 413)
+
+    def test_invalid_json_requests_are_rejected(self):
+        nested = {}
+        for _ in range(13):
+            nested = {"nested": nested}
+        cases = (
+            ("missing content length", {"Content-Type": "application/json"}, b"{}", None),
+            ("negative content length", {"Content-Type": "application/json"}, b"", -1),
+            ("non-numeric content length", {"Content-Type": "application/json"}, b"", "abc"),
+            ("non-json body", {"Content-Type": "text/plain"}, b"{}", "auto"),
+            ("invalid utf8", {"Content-Type": "application/json"}, b"\xff", "auto"),
+            ("invalid json", {"Content-Type": "application/json"}, b"{", "auto"),
+            ("array root", {"Content-Type": "application/json"}, b"[]", "auto"),
+            ("excessive nesting", {"Content-Type": "application/json"}, json.dumps(nested).encode("utf-8"), "auto"),
+            ("oversized string", {"Content-Type": "application/json"}, json.dumps({"value": "x" * (64 * 1024 + 1)}).encode("utf-8"), "auto"),
+            ("oversized collection", {"Content-Type": "application/json"}, json.dumps({"items": [0] * 10_001}).encode("utf-8"), "auto"),
+        )
+        for label, headers, body, content_length in cases:
+            with self.subTest(label=label):
+                status, _, _ = self.raw_request(
+                    "/api/analysis-preflight",
+                    headers=headers,
+                    body=body,
+                    content_length=content_length,
+                )
+                self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":
