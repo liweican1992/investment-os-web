@@ -182,6 +182,19 @@ def workspace_paths(workspace: Path) -> dict[str, Path]:
     }
 
 
+def create_http_server(workspace: Path, host: str, port: int) -> ThreadingHTTPServer:
+    http_server = ThreadingHTTPServer(
+        (host, port),
+        lambda *handler_args, **kwargs: InvestmentHandler(
+            *handler_args,
+            directory=str(APP_ROOT),
+            **kwargs,
+        ),
+    )
+    http_server.paths = workspace_paths(workspace)  # type: ignore[attr-defined]
+    return http_server
+
+
 def openbb_service_config(paths: dict[str, Path]) -> dict[str, Any]:
     """Resolve an optional local OpenBB Platform API without requiring a key."""
     document = read_json(paths["config"], {})
@@ -3463,8 +3476,7 @@ def main() -> None:
     ensure_workspace(workspace)
     start_analysis_worker()
     recover_pending_analyses(workspace_paths(workspace))
-    server = ThreadingHTTPServer((args.host, args.port), lambda *handler_args, **kwargs: InvestmentHandler(*handler_args, directory=str(APP_ROOT), **kwargs))
-    server.paths = workspace_paths(workspace)  # type: ignore[attr-defined]
+    server = create_http_server(workspace, args.host, args.port)
     print(f"Investment OS is running at http://{args.host}:{args.port}")
     print(f"Workspace: {workspace}")
     try:
