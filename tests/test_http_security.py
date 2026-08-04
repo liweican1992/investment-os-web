@@ -4,7 +4,8 @@ import sys
 import tempfile
 import threading
 import unittest
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,54 @@ class HttpSecurityTests(unittest.TestCase):
 
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["status"], "ok")
+
+    def request(self, path, method="GET"):
+        request = Request(f"{self.base_url}{path}", method=method)
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, response.headers, response.read()
+        except HTTPError as error:
+            return error.code, error.headers, error.read()
+
+    def test_public_assets_are_allowlisted(self):
+        expected_types = {
+            "/": "text/html",
+            "/index.html": "text/html",
+            "/app.js": "text/javascript",
+            "/styles.css": "text/css",
+            "/report-links.css": "text/css",
+            "/market-snapshot.css": "text/css",
+        }
+        for path, content_type in expected_types.items():
+            with self.subTest(path=path):
+                status, headers, body = self.request(path)
+                self.assertEqual(status, 200)
+                self.assertTrue(headers.get_content_type().startswith(content_type))
+                self.assertTrue(body)
+
+        status, headers, body = self.request("/app.js?cache=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), "text/javascript")
+        self.assertTrue(body)
+
+    def test_private_project_files_are_not_served(self):
+        for path in (
+            "/.git/config",
+            "/server.py",
+            "/../server.py",
+            "/%2e%2e/server.py",
+            "/README.md",
+            "/skills/manifest.json",
+            "/unknown-private-path",
+        ):
+            with self.subTest(path=path):
+                status, _, body = self.request(path)
+                self.assertEqual(status, 404)
+                self.assertNotIn(b"Local-first server", body)
+
+        status, _, body = self.request("/server.py", method="HEAD")
+        self.assertEqual(status, 404)
+        self.assertEqual(body, b"")
 
 
 if __name__ == "__main__":

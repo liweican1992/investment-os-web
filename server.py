@@ -32,6 +32,14 @@ from zoneinfo import ZoneInfo
 
 APP_ROOT = Path(__file__).resolve().parent
 SEED_FILE = APP_ROOT / "data.json"
+PUBLIC_ASSETS = {
+    "/": (APP_ROOT / "index.html", "text/html; charset=utf-8"),
+    "/index.html": (APP_ROOT / "index.html", "text/html; charset=utf-8"),
+    "/app.js": (APP_ROOT / "app.js", "text/javascript; charset=utf-8"),
+    "/styles.css": (APP_ROOT / "styles.css", "text/css; charset=utf-8"),
+    "/report-links.css": (APP_ROOT / "report-links.css", "text/css; charset=utf-8"),
+    "/market-snapshot.css": (APP_ROOT / "market-snapshot.css", "text/css; charset=utf-8"),
+}
 WRITE_LOCK = threading.RLock()
 ANALYSIS_QUEUE: queue.Queue[tuple[dict[str, Path], Path]] = queue.Queue()
 ANALYSIS_WORKER_STARTED = False
@@ -2764,13 +2772,33 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[{now()}] {fmt % args}")
 
-    def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+    def send_json(self, payload: Any, status: int = HTTPStatus.OK, head: bool = False) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Length", str(0 if head else len(encoded)))
         self.end_headers()
-        self.wfile.write(encoded)
+        if not head:
+            self.wfile.write(encoded)
+
+    def send_public_asset(self, path: str, head: bool = False) -> None:
+        asset = PUBLIC_ASSETS.get(path)
+        if asset is None:
+            self.send_json({"error": "未找到资源"}, HTTPStatus.NOT_FOUND, head=head)
+            return
+        asset_path, content_type = asset
+        try:
+            encoded = asset_path.read_bytes()
+        except (FileNotFoundError, OSError):
+            self.send_json({"error": "资源不可用"}, HTTPStatus.NOT_FOUND, head=head)
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if not head:
+            self.wfile.write(encoded)
 
     def send_markdown(self, content: str, filename: str) -> None:
         encoded = content.encode("utf-8")
@@ -2938,10 +2966,13 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 )
                 self.send_json({"record": record, "result": result, "has_archived_report": archived_report, "report_is_summary": report_is_summary, "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
                 return
+            self.send_public_asset(parsed.path)
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
-        super().do_GET()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.send_public_asset(urlparse(self.path).path, head=True)
 
     def do_POST(self) -> None:  # noqa: N802
         try:
