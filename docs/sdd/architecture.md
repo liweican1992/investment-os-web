@@ -16,6 +16,16 @@ Python 本地服务（server.py）
 
 服务只监听本机地址。程序仓库不包含用户持仓、报告、工作区日志或 API 密钥；用户工作区为运行时数据位置。
 
+### 本地服务安全边界（SEC-01）
+
+v0.7.5 的服务边界是回环地址（`127.0.0.1`、`localhost`、`::1`）。静态 HTTP 表面采用显式 allowlist，只服务 `/`、`/index.html`、`/app.js`、`/styles.css`、`/report-links.css` 和 `/market-snapshot.css`；不会回退到 `SimpleHTTPRequestHandler` 的仓库目录服务，因此源码、`.git`、隐藏文件、README、Skill 清单和编码/普通路径遍历都返回 `404`。报告与日志不属于静态文件表面，只能通过各自已校验的分析路由访问。
+
+所有带 `Origin` 的 `POST`、`DELETE` 和 `OPTIONS` 请求先经过请求守卫：缺少 `Origin` 有意保留给同机 CLI/测试客户端；存在 `Origin` 时必须是无凭据的 HTTP(S) 同源请求，并与请求 `Host` 精确匹配。`null`、格式错误和外部来源在读取请求体或触碰工作区前拒绝。JSON 请求体有大小、编码、根类型、嵌套、字符串和集合上限，拒绝不会产生工作区副作用。
+
+重试与完整报告重生成共享同一份可重放字段契约：从源记录深拷贝市场、分析类型、研究方式、研究 bundle、网络补充、执行 profile、标的、备注、标的 key、profile/纪律草案请求和生成偏好；生命周期字段与端点关系字段重新生成。存在且非空的原始 `execution_profile` 原样保留，只有缺少该字段的旧记录才使用分析类型与网络补充计算兼容回退。两类端点都保留源任务冻结的 `context.json`，仅替换 `context.request` 并写入已有审计时间和源运行 ID。
+
+SEC-01 只加固本地产品边界，不增加认证或云端能力声明。公网/反向代理、多租户授权、租户工作区、隔离执行器和云端 secrets 模型仍属于 CLOUD-01/CLOUD-02，不能通过公开绑定此进程提前实现。
+
 ### 本机执行并发（OPS-01）
 
 `ANALYSIS_QUEUE` 是进程内待领取队列；服务启动时默认启动两个独立的 daemon worker。每个 worker 从队列领取一项后，才调用一个 Codex CLI 子进程，因此同一任务不会被重复执行；短暂的 `record.json` 状态写入仍由 `WRITE_LOCK` 保护。`INVESTMENT_OS_ANALYSIS_CONCURRENCY` 可在启动前配置为 1–4，缺失或无效值回退为 2。`queue_depth` 仅指尚未领取的项目，`analysis_concurrency` 指当前进程配置的 worker 容量。
