@@ -1,0 +1,4 @@
+interface:
+  display_name: "美股持仓收盘复盘"
+  short_description: "基于冻结美股收盘快照生成行动型组合复盘报告"
+  default_prompt: "Use $us-portfolio-close-review to review a US portfolio close from a frozen workspace snapshot."

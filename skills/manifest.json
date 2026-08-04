@@ -1,6 +1,6 @@
 {
   "schema": "investment-os/bundled-skills-v1",
-  "bundle_version": "0.6.17",
+  "bundle_version": "0.7.4",
   "description": "Portable investment Skill sources used by Investment OS Web. No workspace, reports, credentials, caches, or Codex login state are included.",
   "install_policy": {
     "default_overwrite": false,
@@ -20,6 +20,7 @@
     {"name": "investment-os-intraday-analysis", "role": "web-intraday", "required_by": ["intraday"]},
     {"name": "portfolio-intelligence-hub", "role": "workflow-router", "required_by": ["morning", "research"]},
     {"name": "a-share-portfolio-close-review", "role": "web-close-review", "required_by": ["close-review"]},
+    {"name": "us-portfolio-close-review", "role": "web-close-review", "required_by": ["close-review"]},
     {"name": "investment-research", "role": "research-primary", "required_by": ["research:deep"]},
     {"name": "investment-checklist", "role": "research-primary", "required_by": ["research:buy-check"]},
     {"name": "industry-research", "role": "research-primary", "required_by": ["research:industry"]},

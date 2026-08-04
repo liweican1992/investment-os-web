@@ -31,16 +31,16 @@ class MarketSessionGuardTests(unittest.TestCase):
         self.assertEqual(session["recommended_analysis_type"], "close-review")
         self.assertTrue(session["requires_intraday_confirmation"])
 
-    def test_us_post_close_stays_on_intraday_analysis(self):
+    def test_us_post_close_recommends_close_review(self):
         session = server.market_session_state(
             "us",
             datetime(2026, 7, 31, 16, 0, tzinfo=ZoneInfo("America/New_York")),
         )
 
         self.assertEqual(session["phase"], "post-close")
-        self.assertIsNone(session["recommended_analysis_type"])
-        self.assertFalse(session["requires_intraday_confirmation"])
-        self.assertIn("盘后异动分析", session["notice"])
+        self.assertEqual(session["recommended_analysis_type"], "close-review")
+        self.assertTrue(session["requires_intraday_confirmation"])
+        self.assertIn("收盘复盘", session["notice"])
 
     def test_a_share_intraday_needs_explicit_post_close_confirmation(self):
         post_close = {
@@ -56,6 +56,20 @@ class MarketSessionGuardTests(unittest.TestCase):
         self.assertIn("收盘复盘", blocked["errors"][0])
         self.assertTrue(confirmed["can_start"])
         self.assertTrue(confirmed["market_session"]["requires_intraday_confirmation"])
+
+    def test_us_intraday_needs_explicit_post_close_confirmation(self):
+        post_close = {
+            "market": "us", "phase": "post-close", "is_regular_session": False,
+            "recommended_analysis_type": "close-review", "requires_intraday_confirmation": True,
+            "notice": "美股常规交易已收盘。",
+        }
+        with patch.object(server, "market_session_state", return_value=post_close):
+            blocked = server.analysis_preflight(self.paths, "us", "intraday")
+            confirmed = server.analysis_preflight(self.paths, "us", "intraday", after_close_confirmed=True)
+
+        self.assertFalse(blocked["can_start"])
+        self.assertIn("美股常规交易已收盘", blocked["errors"][0])
+        self.assertTrue(confirmed["can_start"])
 
 
 if __name__ == "__main__":

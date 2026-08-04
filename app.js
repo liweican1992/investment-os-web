@@ -176,7 +176,11 @@ function positionRow(item, index) {
   const moneyFields = new Set(["cost", "close", "market_value"]);
   const currency = state.market === "us" ? "$" : "¥";
   const planState = item.intraday_plan ? "已设置" : "未设置";
-  return `<tr data-index="${index}">${columns.map(([key, label]) => moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>` : `<td><input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}" /></td>`).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr><tr class="position-plan-row"><td colspan="7"><details><summary>盘中纪律 / 收盘前验证 <span class="position-plan-state ${item.intraday_plan ? "configured" : "missing"}">${planState}</span></summary><label><textarea aria-label="盘中纪律 / 收盘前验证" data-position-plan-index="${index}" placeholder="例如：跌至研究区只观察；收回某价位并确认量能后再复核">${escapeHtml(item.intraday_plan || "")}</textarea><small>这是你维护的决策条件，会随每次盘中分析冻结；系统不会从历史报告猜测或覆盖它。</small></label></details></td></tr>`;
+  return `<tr data-index="${index}">${columns.map(([key, label]) => {
+    const loadingQuote = key === "close" && item.quote_loading;
+    const input = `<input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}"${loadingQuote ? " disabled placeholder=\"正在获取…\"" : ""} />`;
+    return moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span>${input}</td>` : `<td>${input}</td>`;
+  }).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr><tr class="position-plan-row"><td colspan="7"><details><summary>盘中纪律 / 收盘前验证 <span class="position-plan-state ${item.intraday_plan ? "configured" : "missing"}">${planState}</span></summary><label><textarea aria-label="盘中纪律 / 收盘前验证" data-position-plan-index="${index}" placeholder="例如：跌至研究区只观察；收回某价位并确认量能后再复核">${escapeHtml(item.intraday_plan || "")}</textarea><small>这是你维护的决策条件，会随每次盘中分析冻结；系统不会从历史报告猜测或覆盖它。</small></label></details></td></tr>`;
 }
 
 function watchCard(item, index) {
@@ -241,7 +245,10 @@ function renderMarketEditor() {
 }
 
 function collectMarketEditor() {
-  const positions = [...document.querySelectorAll("#position-editor tr[data-index]")].map((row, index) => ({ ...Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, input.value.trim()])), intraday_plan: document.querySelector(`[data-position-plan-index="${index}"]`)?.value.trim() || "" })).filter((item) => item.symbol || item.name);
+  const positions = [...document.querySelectorAll("#position-editor tr[data-index]")].map((row, index) => {
+    const { quote_loading, quote_error, ...stored } = state.marketData?.positions?.[index] || {};
+    return { ...stored, ...Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, input.value.trim()])), intraday_plan: document.querySelector(`[data-position-plan-index="${index}"]`)?.value.trim() || "" };
+  }).filter((item) => item.symbol || item.name);
   const watchlist = [...document.querySelectorAll(".watch-card[data-watch-index]")].map((card, index) => ({ ...(state.marketData?.watchlist?.[index] || {}), ...Object.fromEntries([...card.querySelectorAll("[data-watch-field]")].map((input) => [input.dataset.watchField, input.value.trim()]) ) })).filter((item) => item.symbol || item.name);
   return { positions, watchlist };
 }
@@ -352,7 +359,7 @@ function updateAnalysisForm() {
   const copy = isResearch
     ? `本次将优先调用 ${mode.skill}；填写目标与特别关注点后，系统会冻结该市场组合与观察池。`
     : type === "close-review"
-      ? `确认后会刷新 A 股收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。${$("#close-review-network").checked ? " 已启用联网补充层，外部资料不会覆盖冻结事实。" : ""}`
+      ? `确认后会刷新 ${marketLabel[market]}收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。${$("#close-review-network").checked ? " 已启用联网补充层，外部资料不会覆盖冻结事实。" : ""}`
       : isIntraday
         ? "确认后会刷新当前盘中行情并冻结真实持仓、观察池和指数快照；Codex 只核验会改变纪律的异动、公告、新闻与行业驱动。"
       : "晨报会冻结真实持仓、成本、观察池及研究条件；本机 Codex 将按晨报 Skill 自主联网获取行情、新闻、公告与财报日历，并归档来源。";
@@ -396,15 +403,31 @@ async function addWatchInstrument(item) {
   await saveMarket({ successMessage: `${item.name} 已加入并保存至${marketLabel[state.market]}观察池` });
 }
 
-function addPositionInstrument(item) {
+async function addPositionInstrument(item) {
   const existing = isExistingInstrument(item.symbol);
   if (existing.inPositions) { toast(`${item.symbol} 已在真实持仓中`); return; }
   closeModal();
-  state.marketData.positions.push({ symbol: item.symbol, name: item.name, quantity: "", cost: "", close: "", market_value: "", intraday_plan: "" });
+  const position = { symbol: item.symbol, name: item.name, quantity: "", cost: "", close: "", market_value: "", intraday_plan: "", quote_loading: true };
+  state.marketData.positions.push(position);
   renderMarketEditor();
-  const row = document.querySelector(`#position-editor tr[data-index="${state.marketData.positions.length - 1}"]`);
-  row?.querySelector('[data-field="quantity"]')?.focus();
-  toast(`已带入 ${item.name}（${item.symbol}）；请填写数量和成本，字段修改后自动保存`);
+  try {
+    const result = await api(`/api/instruments/${encodeURIComponent(state.market)}/${encodeURIComponent(item.symbol)}/quote`);
+    const quote = result.quote || {};
+    position.close = quote.close ?? "";
+    position.quote_asof = quote.as_of || "";
+    position.quote_provider = quote.provider || "";
+    position.name = item.name || result.name || item.symbol;
+    delete position.quote_loading;
+    renderMarketEditor();
+    document.querySelector(`#position-editor tr[data-index="${state.marketData.positions.length - 1}"] [data-field="quantity"]`)?.focus();
+    toast(`已带入 ${position.name}（${item.symbol}）及最新价 ${number(position.close)}；请填写数量和成本`);
+  } catch (error) {
+    delete position.quote_loading;
+    position.quote_error = error.message;
+    renderMarketEditor();
+    document.querySelector(`#position-editor tr[data-index="${state.marketData.positions.length - 1}"] [data-field="quantity"]`)?.focus();
+    toast(`已带入 ${item.name}（${item.symbol}），但最新价暂未获取：${error.message}`);
+  }
 }
 
 function selectResearchInstrument(item) {
@@ -419,7 +442,7 @@ function selectTransactionInstrument(item, transactionDraft = {}) {
 
 async function selectInstrument(mode, item, context = {}) {
   if (mode === "research") selectResearchInstrument(item);
-  else if (mode === "position") addPositionInstrument(item);
+  else if (mode === "position") await addPositionInstrument(item);
   else if (mode === "transaction") selectTransactionInstrument(item, context.transactionDraft);
   else await addWatchInstrument(item);
 }
@@ -613,8 +636,10 @@ async function loadAnalysisPreflight(payload, refreshQuotes) {
 }
 
 function showIntradaySessionChoice(payload, preflight) {
-  const notice = escapeHtml(preflight.market_session?.notice || "A 股常规交易已收盘；建议使用收盘复盘。");
-  openModal(`<div class="modal-head"><p class="kicker">MARKET SESSION</p><h2>A 股已收盘</h2><p>${notice}</p></div><p class="modal-footnote">收盘复盘会刷新并冻结收盘行情，再按真实交易流水、持仓纪律和下一交易日验证项完成复核。若仍选择盘中分析，任务只按异动核验逻辑归档，不会替代收盘复盘。</p><div class="modal-actions"><button id="continue-intraday" class="outline-button">仍按盘中分析</button><button id="switch-to-close-review" class="primary-button">切换至收盘复盘</button></div>`);
+  const market = payload.market;
+  const label = marketLabel[market] || market;
+  const notice = escapeHtml(preflight.market_session?.notice || `${label}常规交易已收盘；建议使用收盘复盘。`);
+  openModal(`<div class="modal-head"><p class="kicker">MARKET SESSION</p><h2>${label}已收盘</h2><p>${notice}</p></div><p class="modal-footnote">收盘复盘会刷新并冻结收盘行情，再按真实交易流水、持仓纪律和下一交易日验证项完成复核。若仍选择盘中分析，任务只按异动核验逻辑归档，不会替代收盘复盘。</p><div class="modal-actions"><button id="continue-intraday" class="outline-button">仍按盘中分析</button><button id="switch-to-close-review" class="primary-button">切换至收盘复盘</button></div>`);
   $("#continue-intraday").addEventListener("click", () => {
     payload.after_close_confirmed = true;
     closeModal();
@@ -623,7 +648,7 @@ function showIntradaySessionChoice(payload, preflight) {
   $("#switch-to-close-review").addEventListener("click", () => {
     $("#analysis-type").value = "close-review";
     updateAnalysisForm();
-    const closeReviewPayload = { ...payload, analysis_type: "close-review", network_supplement: false, after_close_confirmed: false };
+    const closeReviewPayload = { ...payload, analysis_type: "close-review", network_supplement: $("#close-review-network").checked, after_close_confirmed: false };
     closeModal();
     void loadAnalysisPreflight(closeReviewPayload, true).catch((error) => toast(error.message));
   });
@@ -643,7 +668,7 @@ async function startAnalysis(event) {
         return;
       }
     }
-    const refreshQuotes = isResearch || analysisType === "intraday" || (payload.market === "a-share" && analysisType === "close-review");
+    const refreshQuotes = isResearch || analysisType === "intraday" || analysisType === "close-review";
     if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : analysisType === "intraday" ? "正在获取最新盘中行情…" : "正在获取最新收盘行情…"; }
     await loadAnalysisPreflight(payload, refreshQuotes);
   } catch (error) { toast(error.message); }

@@ -1,13 +1,13 @@
 # 本地安装指南
 
-Investment OS 是本机优先应用：程序、内置 Skills 和可选 OpenBB 运行时安装在同事自己的电脑；持仓、交易流水、分析档案、密钥和 Codex 登录态都不会随仓库复制。
+Investment OS 是本机优先应用：程序、内置 Skills 和可选 OpenBB 运行时安装在当前设备；持仓、交易流水、分析档案、密钥和 Codex 登录态都不会随仓库复制。
 
 ## 推荐：从 Git 仓库安装
 
-先确保已经安装 Git、Python 3.9+ 和自己的 Codex CLI。研究任务还需要同事自行完成 `codex login`。
+先确保已经安装 Git、Python 3.9+ 和 Codex CLI。研究任务还需要在本机完成 `codex login`。
 
 ```bash
-git clone --branch v0.7.3 git@github.com:liweican1992/investment-os-web.git
+git clone --branch v0.7.4 https://github.com/liweican1992/investment-os-web.git
 cd investment-os-web
 ./scripts/investment-os setup --with-openbb
 ```
@@ -36,13 +36,13 @@ OpenBB 需要 Python 3.10+；若系统只有 Python 3.9，请先安装 Python 3.
 
 ## 一条 Bootstrap 命令
 
-公开仓库或已配置 Git 凭据的同事可下载一个固定版本的 bootstrap 脚本：
+公开仓库使用者或已配置 Git 凭据的环境可下载固定版本的 bootstrap 脚本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/liweican1992/investment-os-web/v0.7.3/scripts/bootstrap.sh | sh -s -- --with-openbb
+curl -fsSL https://raw.githubusercontent.com/liweican1992/investment-os-web/v0.7.4/scripts/bootstrap.sh | sh -s -- --with-openbb
 ```
 
-它会把 `v0.7.3` 克隆到 `~/Applications/InvestmentOS` 后执行相同设置。已存在的安装目录会被拒绝，绝不覆盖。私有仓库若无法访问 GitHub Raw，请使用上面的 Git clone 方式。
+它会把 `v0.7.4` 克隆到 `~/Applications/InvestmentOS` 后执行相同设置。已存在的安装目录会被拒绝，绝不覆盖。私有仓库若无法访问 GitHub Raw，请使用上面的 Git clone 方式。
 
 ## 诊断与更新
 
@@ -51,14 +51,14 @@ curl -fsSL https://raw.githubusercontent.com/liweican1992/investment-os-web/v0.7
 ./scripts/investment-os setup --dry-run
 ```
 
-`doctor` 只显示 Python、Codex CLI、端口与 OpenBB 就绪状态，以及是否发现可复用的 OpenBB 运行时；不读取持仓或上传数据。首次安装成功并不代表 Codex 已登录；请在同事自己的终端执行 `codex login`。
+`doctor` 只显示 Python、Codex CLI、端口与 OpenBB 就绪状态，以及是否发现可复用的 OpenBB 运行时；不读取持仓或上传数据。首次安装成功并不代表 Codex 已登录；请在本机终端执行 `codex login`。
 
-若内置 Skills 与该同事已有同名 Skill 冲突，安装会安全停止。确认需要以此仓库版本替换时，才添加 `--replace-skills`。
+若内置 Skills 与本机已有同名 Skill 冲突，安装会安全停止。确认需要以此仓库版本替换时，才添加 `--replace-skills`。
 
 ## 交给 Codex 安装
 
-同事也可以将下面的文字发给自己的 Codex：
+也可将下面的文字发送给本机 Codex：
 
-> 请从 `git@github.com:liweican1992/investment-os-web.git` 的 `v0.7.3` 安装 Investment OS。先阅读 `docs/INSTALL.md`，然后执行 `./scripts/investment-os setup --with-openbb`。先校验并复用已有 OpenBB；只有没有可用运行时才创建项目受管环境。不要复制任何持仓、分析档案、API key 或 Codex 登录态；安装后运行 doctor 并报告缺少的本机依赖。
+> 请从 `https://github.com/liweican1992/investment-os-web.git` 的 `v0.7.4` 安装 Investment OS。先阅读 `docs/INSTALL.md`，然后执行 `./scripts/investment-os setup --with-openbb`。先校验并复用已有 OpenBB；只有没有可用运行时才创建项目受管环境。不要复制任何持仓、分析档案、API key 或 Codex 登录态；安装后运行 doctor 并报告缺少的本机依赖。
 
-Codex 仍会使用同事本人电脑上的 Git 权限、Python 环境与登录授权；不会也不能使用开发者的授权。
+Codex 会使用当前设备上的 Git 权限、Python 环境与登录授权；不会也不能使用其他设备或开发者的授权。

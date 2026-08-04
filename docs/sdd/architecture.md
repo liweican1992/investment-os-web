@@ -49,9 +49,13 @@ Python 本地服务（server.py）
 
 ### 收盘时段路由保护（IA-02）
 
-`market_session_state` 是服务端的纯函数，使用 `Asia/Shanghai` 与 `America/New_York`（含夏令时）给预检返回常规交易时段提示。它不是交易所假期日历，周末/非时段只给出提示；行情是否实际更新仍由市场适配器决定。A 股交易日 15:00 后的 `intraday` 预检返回 `requires_intraday_confirmation=true` 和 `recommended_analysis_type=close-review`；服务端只在 `after_close_confirmed=true` 时允许继续创建盘中任务，防止绕过网页静默误路由。
+`market_session_state` 是服务端的纯函数，使用 `Asia/Shanghai` 与 `America/New_York`（含夏令时）给预检返回常规交易时段提示。它不是交易所假期日历，周末/非时段只给出提示；行情是否实际更新仍由市场适配器决定。A 股交易日 15:00 后、美股交易日 16:00 后的 `intraday` 预检均返回 `requires_intraday_confirmation=true` 和 `recommended_analysis_type=close-review`；服务端只在 `after_close_confirmed=true` 时允许继续创建盘中任务，防止绕过网页静默误路由。前端可将任务切换至对应市场的收盘复盘；两者都不生成中间任务或改写原始事实。
 
-美股交易日 16:00 后返回 `post-close`，但没有替代任务类型：仍按 `intraday` 创建盘后异动分析。前端可以将 A 股任务重定向到现有收盘复盘，或将美股提示展示在预检中；两者都不生成中间任务或改写原始事实。
+### 美股收盘复盘（CR-02）
+
+`analysis_type=close-review, market=us` 在创建 `AnalysisJob` 前调用 `refresh_us_market_indexes`，再将刷新后的指数、真实持仓、观察池及其 `last_quote_refresh` 冻结入 `context.json`。执行器在隔离任务目录中调用项目随附的 `$us-portfolio-close-review`，归档 `result.md`、执行日志与可选 `research-sources.md`。默认仅使用冻结事实；用户显式启用联网补充时，Skill 可核验 SEC/IR、交易所披露和新闻，但只能写进任务档案，不能改写市场快照、Portfolio 或 Journal。
+
+未来云端执行器复用相同的 `AnalysisJob` 输入/输出契约：将刷新适配器置于租户范围、冻结输入后在受限工作目录执行，并只归档允许输出。
 
 ## 3. 数据域与不可变性
 

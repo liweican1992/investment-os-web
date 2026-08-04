@@ -140,15 +140,13 @@ def market_session_state(market: str, at: datetime | None = None) -> dict[str, A
         return {**base, "phase": "regular", "is_regular_session": True, "notice": f"{config['label']}处于常规交易时段。"}
     close_minute = sessions[-1][1]
     if minute_of_day >= close_minute:
-        if market == "a-share":
-            return {
-                **base,
-                "phase": "post-close",
-                "recommended_analysis_type": "close-review",
-                "requires_intraday_confirmation": True,
-                "notice": "A 股常规交易已收盘；建议切换为收盘复盘。",
-            }
-        return {**base, "phase": "post-close", "notice": "美股常规交易已收盘；本次仍按盘后异动分析执行。"}
+        return {
+            **base,
+            "phase": "post-close",
+            "recommended_analysis_type": "close-review",
+            "requires_intraday_confirmation": True,
+            "notice": f"{config['label']}常规交易已收盘；建议切换为收盘复盘。",
+        }
     return {**base, "notice": f"{config['label']}当前不在常规交易时段；实际开市状态仍以最新行情快照为准。"}
 
 
@@ -1411,14 +1409,15 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         raise ValueError(f"{mode['label']}仅支持 A 股")
     data = get_market_data(paths, market)
     research_bundle = load_research_bundle(paths, research_bundle_id) if analysis_type == "research" and research_bundle_id else None
-    refresh_before_freeze = analysis_type == "intraday" or (market == "a-share" and analysis_type == "close-review")
+    refresh_before_freeze = analysis_type in {"intraday", "close-review"}
     market_session = market_session_state(market)
     warnings: list[str] = []
     errors: list[str] = []
     if analysis_type == "research" and not target:
         errors.append(f"{mode['label'] if mode else '单股深度研究'}需要填写目标。")
     if analysis_type == "intraday" and market_session["requires_intraday_confirmation"] and not after_close_confirmed:
-        errors.append("A 股常规交易已收盘；请选择收盘复盘，或显式确认仍按盘中分析继续。")
+        market_name = "A 股" if market == "a-share" else "美股"
+        errors.append(f"{market_name}常规交易已收盘；请选择收盘复盘，或显式确认仍按盘中分析继续。")
     if analysis_type == "research" and research_bundle:
         if research_bundle.get("market") != market or research_bundle.get("target") != target or research_bundle.get("research_mode") != mode_key:
             errors.append("研究数据包与当前市场、目标或研究方式不一致，请重新准备。")
@@ -1467,8 +1466,8 @@ def analysis_preflight(paths: dict[str, Path], market: str, analysis_type: str, 
         "analysis_type": analysis_type,
         "research_mode": mode_key if analysis_type == "research" else "",
         "research_mode_label": mode["label"] if analysis_type == "research" and mode else "",
-        "network_supplement": bool(network_supplement and market == "a-share" and analysis_type == "close-review"),
-        "execution_profile": execution_profile(analysis_type, bool(network_supplement and market == "a-share" and analysis_type == "close-review")),
+        "network_supplement": bool(network_supplement and analysis_type == "close-review"),
+        "execution_profile": execution_profile(analysis_type, bool(network_supplement and analysis_type == "close-review")),
         "research_data": research_bundle,
         "research_data_required": mode["required_data"] if analysis_type == "research" and mode else [],
         "target": target,
@@ -1818,17 +1817,10 @@ def search_a_share_tencent(query: str) -> list[dict[str, str]]:
         exchange, symbol, name, _, security_type = fields[:5]
         if exchange.lower() not in {"sh", "sz", "bj"} or not re.fullmatch(r"\d{6}", symbol) or not name or symbol in seen:
             continue
-        # Keep exchange-listed A-shares and ETFs, but do not present overseas
-        # lookalikes in an A-share search result.
         if not (security_type.upper().startswith("GP-A") or "ETF" in security_type.upper()):
             continue
         seen.add(symbol)
-        results.append({
-            "symbol": symbol,
-            "name": name,
-            "exchange": "ETF" if "ETF" in security_type.upper() else "A 股",
-            "provider": "tencent",
-        })
+        results.append({"symbol": symbol, "name": name, "exchange": "ETF" if "ETF" in security_type.upper() else "A 股", "provider": "tencent"})
     return results
 
 
@@ -2166,6 +2158,46 @@ def fetch_us_market(symbols: list[str], paths: dict[str, Path] | None = None) ->
     return snapshot
 
 
+def fetch_instrument_quote(paths: dict[str, Path], market: str, raw_symbol: str) -> dict[str, Any]:
+    """Fetch one selectable instrument's quote without writing a portfolio snapshot."""
+    symbol = canonical_symbol(market, raw_symbol)
+    if not symbol:
+        raise ValueError("证券代码格式不正确")
+    if market == "a-share":
+        snapshot = fetch_a_share_market([symbol])
+        quote = snapshot.get("quotes", {}).get(symbol)
+        if not isinstance(quote, dict) or not value_number(quote.get("close")):
+            detail = (snapshot.get("errors") or ["没有返回有效报价"])[0]
+            raise ValueError(f"未获取到 {symbol} 的最新行情：{detail}")
+        as_of = f"{quote.get('date', '')} {quote.get('time', '')}".strip() or snapshot["fetched_at"]
+        return {
+            "market": market,
+            "symbol": symbol,
+            "name": str(quote.get("name") or symbol),
+            "quote": {
+                "close": quote["close"], "previous_close": quote.get("previous_close"),
+                "change_pct": quote.get("change_pct"), "provider": quote.get("provider") or snapshot["provider"],
+                "as_of": as_of,
+            },
+        }
+    if market == "us":
+        try:
+            quote = preferred_us_quote(paths, "/api/v1/equity/price/historical", symbol)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"未获取到 {symbol} 的最新行情：{exc}") from exc
+        return {
+            "market": market,
+            "symbol": symbol,
+            "name": str(quote.get("name") or symbol),
+            "quote": {
+                "close": quote["close"], "previous_close": quote.get("previous_close"),
+                "change_pct": quote.get("change_pct"), "provider": quote.get("provider") or "yahoo-finance",
+                "as_of": now(),
+            },
+        }
+    raise ValueError("不支持的市场")
+
+
 def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Persist US index, holding, and watchlist quotes in one snapshot."""
     portfolio_path = market_document(paths, "us", "portfolio")
@@ -2384,6 +2416,36 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 8. 完整 Markdown 正文必须在执行过程中写入 `{archive_file}`。最终聊天回复只提供一句交付摘要；该摘要会由 CLI 单独归档，绝不能覆盖完整报告。
 
 仅供个人研究，不构成投资建议。"""
+    if record["market"] == "us" and record["analysis_type"] == "close-review":
+        network_instruction = f"""
+本次已明确启用“联网补充复盘”。在不改变任何冻结事实的前提下，可联网查询公司 IR、SEC/交易所披露、财报日历、新闻和行业背景；每一条用于判断的外部资料必须记录 URL、访问或披露时间、来源与核验状态，并写入 `{research_sources_file or context_file.with_name('research-sources.md')}`。只有该资料会改变某一持仓、观察池或下一交易日纪律时，才可写入正文；无关宏观资讯不得凑数。报告另设“联网补充（非冻结事实）”小节，明确它们不能替换持仓、成本、价格、市值和指数。不得上传本机文件、完整持仓、账户或其他敏感信息。
+""" if record.get("network_supplement") else ""
+        return f"""这是一次网页工作台的美股真实持仓收盘复盘，不是泛化美股市场摘要。
+
+必须先读取并严格遵循 `$us-portfolio-close-review`。不得以泛化复盘模板替代它。
+
+本次冻结输入快照：{context_file}
+额外关注：{extra}
+
+网页模式硬性规则：
+1. `market_data.positions` 是本次真实持仓数量、成本、收盘价与市值的唯一事实；`market_data.watchlist` 是唯一观察池事实；`market_data.last_quote_refresh` 是唯一指数、来源和时间事实。该任务只能在美东常规交易时段结束后发起；“收盘”仅指网页刚刷新并冻结的相邻日线收盘事实，不得将盘后报价或外部实时价格混入。
+2. 不读取旧报告、外部决策台账或模型记忆来覆盖、补造或改写快照。不要重新拉取行情；网页已在冻结前完成刷新。快照缺数据、行情降级或日期不是最近有效交易日时必须如实写缺口。{network_instruction}
+3. 不执行交易、不修改网页持仓、观察池、交易流水、决策台账或外部 CSV。网页分析目录中的 `context.json` 与 `result.md` 已是不可覆盖档案。
+4. `market_data.recent_transactions` 是本次已冻结的真实交易流水上下文。若其中有本交易日或最近交易日的同标的买卖，才可在“交易与纪律校验”中说明成交后数量、已实现盈亏（若提供）及按冻结收盘价可计算的机会成本/保留仓位表现；不得把未记录计划或旧报告当作已成交事实。
+5. 账面浮盈亏只在成本大于 0 且收盘价有效时计算；没有逐标的 `previous_close`/`change_pct` 时，不得把相对成本变化写成当日盈亏。成本为 0 仅表示成本基准已归零，写“账面浮盈亏不适用”，不得当作数据错误。观察池没有当日价格时，不得声称触发或未触发。
+6. ETF/指数类持仓应根据冻结的跟踪指数和持仓规则说明传导关系，不套用公司公告模板。除非启用联网补充且资料会改变行动，否则不得归因公司新闻、盘后消息或宏观事件。
+7. 默认不联网，只基于冻结快照输出“行动型美股收盘简报”；禁止把数据校验逐标的展开成冗长说明：
+   - `## 一句话结论`：1–2 句，直接说明组合今天应维持/调整什么纪律。
+   - `## 今日盘面`：最多 2 句；只列与真实持仓或观察池行动有关的指数、风格或行业事实。
+   - `## 持仓行动卡`：一张表，逐项仅保留“收盘 / 当日、当前动作、下一触发条件”；不要重复市值、权重、成本等可审计字段，除非它们改变动作。
+   - `## 观察池例外`：只列触及研究区、暂停线、数据冲突或需要关注的标的；没有例外时写“无新增信号”，不得逐项复述全部空仓标的。
+   - `## 交易与纪律校验`：仅基于 `recent_transactions` 与快照可计算的数字；无交易或无法计算则不写“回测/机会成本”。
+   - `## 下一交易日只看三项`：最多三条，每条包含可验证条件与对应动作。
+   - `## 审计说明`：一行说明冻结时间（含时区）、来源、数据缺口与输入快照路径；不要在正文重复工作流日志或泛化免责声明。
+   只有明确启用且存在“会改变动作”的公司/行业资料时，才在上述内容后追加 `## 联网补充（非冻结事实）`，最多三条。
+8. 所有数值仍须可回溯到冻结快照；正文优先服务下一交易日判断，不是快照字段逐字转录。完整 Markdown 正文必须在执行过程中写入 `{archive_file}`。最终聊天回复只提供一句交付摘要；该摘要会由 CLI 单独归档，绝不能覆盖完整报告。
+
+仅供个人研究，不构成投资建议。"""
     research_instruction = ""
     if record["analysis_type"] == "research":
         supporting = "、".join(f"${name}" for name in mode.get("supporting_skills", []))
@@ -2547,7 +2609,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     profile_path = run_dir / "stock-profile.json"
     record["status"] = "running"
     record["started_at"] = now()
-    record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据冻结持仓、生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else "正在执行本机 A 股持仓收盘复盘 Skill，并联网补充公告、新闻和行业资料。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" and record.get("network_supplement") else "正在执行本机 A 股持仓收盘复盘 Skill 与决策台账流程。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
+    record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据冻结持仓、生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else f"正在执行本机{'联网补充的' if record.get('network_supplement') else ''}{'A 股' if record['market'] == 'a-share' else '美股'}持仓收盘复盘 Skill。" if record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
     with WRITE_LOCK:
         write_json(record_path, record)
 
@@ -2605,7 +2667,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             materialize_discipline_draft_report(run_dir, record_for_render)
         if not result_path.exists():
             raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
-        completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "候选行动卡已归档；请在标的档案审阅并手动采用。" if record["analysis_type"] == "discipline-draft" else "A 股持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["market"] == "a-share" and record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
+        completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "候选行动卡已归档；请在标的档案审阅并手动采用。" if record["analysis_type"] == "discipline-draft" else f"{'A 股' if record['market'] == 'a-share' else '美股'}持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         if record.get("profile_requested"):
             profile, profile_error = validate_stock_profile(read_json(profile_path, None), str(record.get("instrument_key", "")), str(record.get("id", "")))
             record["profile_status"] = "valid" if profile else "unavailable"
@@ -2799,6 +2861,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 return
             if parsed.path.startswith("/api/instruments/"):
                 parts = parsed.path.split("/")
+                if len(parts) == 6 and parts[5] == "quote":
+                    self.send_json(fetch_instrument_quote(self.paths, parts[3], parts[4]))
+                    return
                 if len(parts) == 5:
                     self.send_json(instrument_detail(self.paths, parts[3], parts[4]))
                     return
@@ -3231,7 +3296,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     if market == "a-share" and analysis_type in {"intraday", "close-review", "research"}:
                         refresh_a_share_quotes(self.paths)
                         refreshed = True
-                    if market == "us" and analysis_type in {"intraday", "research"}:
+                    if market == "us" and analysis_type in {"intraday", "close-review", "research"}:
                         refresh_us_market_indexes(self.paths)
                         refreshed = True
                 if body.get("prepare_research_data"):
@@ -3272,7 +3337,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("；".join(preflight["errors"]))
                 quote_refresh = None
                 use_preflight_quotes = bool(body.get("use_preflight_quotes"))
-                if analysis_type == "intraday" or (market == "a-share" and analysis_type == "close-review"):
+                if analysis_type in {"intraday", "close-review"}:
                     if use_preflight_quotes:
                         quote_refresh = get_market_data(self.paths, market).get("last_quote_refresh")
                     elif market == "a-share":

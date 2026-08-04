@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
 # Bootstrap from a released tag.  Suitable for a public GitHub repository or
-# for a colleague who already has Git credentials for a private repository.
+# for any environment that already has Git credentials for a private repository.
 set -eu
 
 REPO_URL=${INVESTMENT_OS_REPO_URL:-https://github.com/liweican1992/investment-os-web.git}
-REF=${INVESTMENT_OS_REF:-v0.7.3}
+REF=${INVESTMENT_OS_REF:-v0.7.4}
 APP_DIR=${INVESTMENT_OS_APP_DIR:-"$HOME/Applications/InvestmentOS"}
 
 while [ "$#" -gt 0 ]; do
