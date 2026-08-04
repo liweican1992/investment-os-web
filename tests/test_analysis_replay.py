@@ -72,10 +72,49 @@ class AnalysisReplayTests(unittest.TestCase):
             method="POST",
         )
         try:
-            with urlopen(request, timeout=5) as response:
+            with urlopen(request, timeout=2) as response:
                 return response.status, json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
-            return error.code, json.loads(error.read().decode("utf-8"))
+            try:
+                return error.code, json.loads(error.read().decode("utf-8"))
+            finally:
+                error.close()
+
+    def concurrent_posts(self, base_url, path, count=2):
+        start = threading.Barrier(count, timeout=2)
+        results = []
+        results_lock = threading.Lock()
+
+        def send():
+            try:
+                start.wait()
+                result = self.post_json(base_url, path)
+            except Exception as error:  # noqa: BLE001
+                result = error
+            with results_lock:
+                results.append(result)
+
+        threads = [threading.Thread(target=send, daemon=True) for _ in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        return results
+
+    def add_source_read_barrier(self, source_dir):
+        original_read_json = server.read_json
+        source_read_barrier = threading.Barrier(2, timeout=0.5)
+
+        def read_json_with_barrier(path, fallback):
+            if Path(path) == source_dir / "record.json":
+                try:
+                    source_read_barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            return original_read_json(path, fallback)
+
+        return read_json_with_barrier
 
     def test_replay_helper_copies_execution_intent_deeply(self):
         source = self.source_fixture()
@@ -128,6 +167,24 @@ class AnalysisReplayTests(unittest.TestCase):
         self.assertEqual(new_context["audit_marker"], "retain")
         self.assertNotEqual(new_record["id"], source["id"])
 
+    def test_retry_endpoint_reserves_source_once_under_concurrency(self):
+        source = self.source_fixture()
+        source["id"] = "failed-concurrent"
+        source["retry_count"] = 0
+        source_dir = self.create_archive(source)
+        base_url = self.start_server()
+
+        with patch.object(server, "read_json", side_effect=self.add_source_read_barrier(source_dir)), \
+             patch.object(server, "enqueue_analysis") as enqueue:
+            results = self.concurrent_posts(base_url, "/api/analyses/failed-concurrent/retry")
+
+        statuses = sorted(result[0] for result in results if isinstance(result, tuple))
+        self.assertEqual(statuses, [202, 400])
+        self.assertEqual(enqueue.call_count, 1)
+        records = server.list_analyses(server.workspace_paths(self.workspace))
+        self.assertEqual({record["id"] for record in records}, {"failed-concurrent", next(record["id"] for record in records if record["id"] != "failed-concurrent")})
+        self.assertEqual(server.read_json(source_dir / "record.json", {})["retry_count"], 1)
+
     def test_regenerate_endpoint_preserves_execution_intent_and_frozen_context(self):
         source = self.source_fixture()
         source.update({"id": "legacy-research", "analysis_type": "research", "status": "completed"})
@@ -155,6 +212,27 @@ class AnalysisReplayTests(unittest.TestCase):
         self.assertEqual(new_record["status"], "queued")
         self.assertEqual(new_context["audit_marker"], "retain")
         self.assertNotEqual(new_record["id"], source["id"])
+
+    def test_regenerate_endpoint_reserves_source_once_under_concurrency(self):
+        source = self.source_fixture()
+        source.update({"id": "legacy-concurrent", "analysis_type": "research", "status": "completed"})
+        source_dir = self.create_archive(
+            source,
+            {"schema": "investment-os/analysis-context-v1", "request": source, "audit_marker": "retain"},
+            result="已完成并准出\n",
+        )
+        base_url = self.start_server()
+
+        with patch.object(server, "read_json", side_effect=self.add_source_read_barrier(source_dir)), \
+             patch.object(server, "enqueue_analysis") as enqueue:
+            results = self.concurrent_posts(base_url, "/api/analyses/legacy-concurrent/regenerate")
+
+        statuses = sorted(result[0] for result in results if isinstance(result, tuple))
+        self.assertEqual(statuses, [202, 400])
+        self.assertEqual(enqueue.call_count, 1)
+        records = server.list_analyses(server.workspace_paths(self.workspace))
+        self.assertEqual(len(records), 2)
+        self.assertEqual(server.read_json(source_dir / "record.json", {}).get("regenerated_by") is not None, True)
 
 
 if __name__ == "__main__":

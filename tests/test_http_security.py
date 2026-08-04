@@ -44,10 +44,13 @@ class HttpSecurityTests(unittest.TestCase):
     def request(self, path, method="GET", headers=None, data=None):
         request = Request(f"{self.base_url}{path}", method=method, headers=headers or {}, data=data)
         try:
-            with urlopen(request, timeout=5) as response:
+            with urlopen(request, timeout=2) as response:
                 return response.status, response.headers, response.read()
         except HTTPError as error:
-            return error.code, error.headers, error.read()
+            try:
+                return error.code, error.headers, error.read()
+            finally:
+                error.close()
 
     def json_request(self, path, payload, origin=None):
         headers = {"Content-Type": "application/json"}
@@ -227,7 +230,7 @@ class HttpSecurityTests(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertEqual(server.validate_bind_host(host), host)
 
-        for host in ("0.0.0.0", "::", "192.168.1.20", "8.8.8.8", "example.test"):
+        for host in ("0.0.0.0", "127.0.0.2", "::", "192.168.1.20", "8.8.8.8", "example.test"):
             with self.subTest(host=host):
                 with self.assertRaisesRegex(ValueError, "CLOUD-01"):
                     server.validate_bind_host(host)

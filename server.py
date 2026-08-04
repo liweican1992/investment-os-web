@@ -274,13 +274,7 @@ def same_origin(request_host: str, origin: str) -> bool:
 
 def validate_bind_host(host: str) -> str:
     value = str(host).strip()
-    if value == "localhost":
-        return value
-    try:
-        address = ipaddress.ip_address(value)
-    except ValueError:
-        address = None
-    if address is not None and address.is_loopback:
+    if value in {"127.0.0.1", "localhost", "::1"}:
         return value
     raise ValueError("本版本仅支持 127.0.0.1、localhost 和 ::1；公网/非回环服务属于 CLOUD-01，当前不支持")
 
@@ -3395,40 +3389,47 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 source_dir = analysis_path(self.paths, analysis_id)
                 if not source_dir:
                     raise ValueError("未找到分析记录")
-                source_record = read_json(source_dir / "record.json", {})
-                source_result = resolve_report_file(source_dir)
-                source_text = source_result.read_text(encoding="utf-8", errors="replace") if source_result else ""
-                is_legacy_summary = bool(
-                    source_record.get("status") == "completed"
-                    and source_record.get("analysis_type") == "research"
-                    and source_result
-                    and source_result.stat().st_size < 2048
-                    and not (source_dir / "summary.md").is_file()
-                    and "已完成并准出" in source_text
-                )
-                if not is_legacy_summary:
-                    raise ValueError("仅可为缺少完整正文的旧深度研究重生成报告")
-                if source_record.get("regenerated_by"):
-                    raise ValueError("该旧任务已创建过完整报告重生成任务，请查看对应的新记录")
-                source_context = read_json(source_dir / "context.json", {})
-                if not source_context:
-                    raise ValueError("该任务缺少冻结输入，无法重生成完整报告")
-                run_id = uuid.uuid4().hex[:12]
-                run_dir = self.paths["analyses"] / today() / run_id
-                run_dir.mkdir(parents=True, exist_ok=False)
-                record = replay_analysis_record(source_record, run_id, "regenerated_from", analysis_id)
-                record.update({
-                    "created_at": now(),
-                    "queued_at": now(),
-                    "status": "queued",
-                    "status_detail": f"正在使用 {analysis_id} 的冻结输入重生成完整报告，等待本机 Codex 执行。",
-                })
-                regenerate_context = {**source_context, "request": record, "regenerated_at": now(), "source_run_id": analysis_id}
-                source_record["regenerated_by"] = run_id
                 with WRITE_LOCK:
-                    write_json(source_dir / "record.json", source_record)
-                    write_json(run_dir / "record.json", record)
-                    write_json(run_dir / "context.json", regenerate_context)
+                    source_record = read_json(source_dir / "record.json", {})
+                    source_result = resolve_report_file(source_dir)
+                    source_text = source_result.read_text(encoding="utf-8", errors="replace") if source_result else ""
+                    is_legacy_summary = bool(
+                        source_record.get("status") == "completed"
+                        and source_record.get("analysis_type") == "research"
+                        and source_result
+                        and source_result.stat().st_size < 2048
+                        and not (source_dir / "summary.md").is_file()
+                        and "已完成并准出" in source_text
+                    )
+                    if not is_legacy_summary:
+                        raise ValueError("仅可为缺少完整正文的旧深度研究重生成报告")
+                    if source_record.get("regenerated_by"):
+                        raise ValueError("该旧任务已创建过完整报告重生成任务，请查看对应的新记录")
+                    source_context = read_json(source_dir / "context.json", {})
+                    if not source_context:
+                        raise ValueError("该任务缺少冻结输入，无法重生成完整报告")
+                    run_id = uuid.uuid4().hex[:12]
+                    run_dir = self.paths["analyses"] / today() / run_id
+                    record = replay_analysis_record(source_record, run_id, "regenerated_from", analysis_id)
+                    record.update({
+                        "created_at": now(),
+                        "queued_at": now(),
+                        "status": "queued",
+                        "status_detail": f"正在使用 {analysis_id} 的冻结输入重生成完整报告，等待本机 Codex 执行。",
+                    })
+                    regenerate_context = {**source_context, "request": record, "regenerated_at": now(), "source_run_id": analysis_id}
+                    created_run_dir = False
+                    try:
+                        run_dir.mkdir(parents=True, exist_ok=False)
+                        created_run_dir = True
+                        write_json(run_dir / "record.json", record)
+                        write_json(run_dir / "context.json", regenerate_context)
+                        source_record["regenerated_by"] = run_id
+                        write_json(source_dir / "record.json", source_record)
+                    except Exception:
+                        if created_run_dir and run_dir.exists():
+                            shutil.rmtree(run_dir)
+                        raise
                 enqueue_analysis(self.paths, run_dir)
                 self.send_json({"ok": True, "record": record}, HTTPStatus.ACCEPTED)
                 return
@@ -3437,33 +3438,40 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 source_dir = analysis_path(self.paths, analysis_id)
                 if not source_dir:
                     raise ValueError("未找到分析记录")
-                source_record = read_json(source_dir / "record.json", {})
-                if source_record.get("status") not in {"failed", "blocked"}:
-                    raise ValueError("仅失败或待处理的任务可以重试")
-                retry_count = int(source_record.get("retry_count", 0))
-                if retry_count >= 1:
-                    raise ValueError("为避免重复消耗，单条冻结输入最多安全重试一次")
-                source_context = read_json(source_dir / "context.json", {})
-                if not source_context:
-                    raise ValueError("该任务缺少冻结输入，无法安全重试")
-                run_id = uuid.uuid4().hex[:12]
-                run_dir = self.paths["analyses"] / today() / run_id
-                run_dir.mkdir(parents=True, exist_ok=False)
-                record = replay_analysis_record(source_record, run_id, "retry_of", analysis_id)
-                record.update({
-                    "created_at": now(),
-                    "queued_at": now(),
-                    "status": "queued",
-                    "status_detail": f"正在使用 {analysis_id} 的冻结输入重试，等待本机 Codex 执行。",
-                    "retry_count": retry_count + 1,
-                })
-                retry_context = {**source_context, "request": record, "retried_at": now(), "source_run_id": analysis_id}
-                source_record["retry_count"] = retry_count + 1
-                source_record["retried_by"] = run_id
                 with WRITE_LOCK:
-                    write_json(source_dir / "record.json", source_record)
-                    write_json(run_dir / "record.json", record)
-                    write_json(run_dir / "context.json", retry_context)
+                    source_record = read_json(source_dir / "record.json", {})
+                    if source_record.get("status") not in {"failed", "blocked"}:
+                        raise ValueError("仅失败或待处理的任务可以重试")
+                    retry_count = int(source_record.get("retry_count", 0))
+                    if retry_count >= 1:
+                        raise ValueError("为避免重复消耗，单条冻结输入最多安全重试一次")
+                    source_context = read_json(source_dir / "context.json", {})
+                    if not source_context:
+                        raise ValueError("该任务缺少冻结输入，无法安全重试")
+                    run_id = uuid.uuid4().hex[:12]
+                    run_dir = self.paths["analyses"] / today() / run_id
+                    record = replay_analysis_record(source_record, run_id, "retry_of", analysis_id)
+                    record.update({
+                        "created_at": now(),
+                        "queued_at": now(),
+                        "status": "queued",
+                        "status_detail": f"正在使用 {analysis_id} 的冻结输入重试，等待本机 Codex 执行。",
+                        "retry_count": retry_count + 1,
+                    })
+                    retry_context = {**source_context, "request": record, "retried_at": now(), "source_run_id": analysis_id}
+                    created_run_dir = False
+                    try:
+                        run_dir.mkdir(parents=True, exist_ok=False)
+                        created_run_dir = True
+                        write_json(run_dir / "record.json", record)
+                        write_json(run_dir / "context.json", retry_context)
+                        source_record["retry_count"] = retry_count + 1
+                        source_record["retried_by"] = run_id
+                        write_json(source_dir / "record.json", source_record)
+                    except Exception:
+                        if created_run_dir and run_dir.exists():
+                            shutil.rmtree(run_dir)
+                        raise
                 enqueue_analysis(self.paths, run_dir)
                 self.send_json({"ok": True, "record": record}, HTTPStatus.ACCEPTED)
                 return
