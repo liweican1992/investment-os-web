@@ -5,7 +5,7 @@
 | ID | 需求 | 优先级 | 目标版本 | 状态 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
 | DIST-01 | 可分发 Git 本地安装：setup／doctor／serve、OpenBB 自动复用／受管安装与独立工作区 | P0 | v0.7.1 | in-progress | 可携带工作区契约 |
-| SEC-01 | 本地服务安全边界：公共静态资源 allowlist、同源写请求、JSON 限制、重放语义与回环绑定 | P0 | v0.7.5 | in-progress | DIST-01、AnalysisJob 档案契约 |
+| SEC-01 | 本地服务安全边界：公共静态资源 allowlist、同源写请求、JSON 限制、重放语义与回环绑定 | P0 | v0.7.5 | verified | DIST-01、AnalysisJob 档案契约 |
 | DIST-02 | 内置投研 Skill 包、可审计安装器与网页晨报契约 | P0 | v0.6.12 | verified | DIST-01、MB-01 |
 | OPS-01 | 本机 Codex 双 worker 分析执行与可配置并发上限 | P1 | v0.6.14 | verified | AnalysisJob 档案隔离 |
 | DL-01 | 全功能数据联动、稳定 ID 与可追溯引用链 | P0 | v0.7 | confirmed | 工作区对象契约 |
