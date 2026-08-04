@@ -4,7 +4,7 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8766/");
 }
 
-const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null };
+const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "交易纪律" };
 const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
@@ -373,7 +373,10 @@ function instrumentSearchCopy(market, mode) {
   const source = market === "a-share"
     ? "按股票名称、拼音或六码代码搜索。结果来自东方财富公开证券目录。"
     : "按公司名称或代码搜索。结果来自 Yahoo Finance。";
-  return `${source}${mode === "research" ? " 选中后会填入本次深度研究，不会修改组合或观察池。" : " 选中后会立即加入并保存至当前观察池。"}`;
+  if (mode === "research") return `${source} 选中后会填入本次深度研究，不会修改组合或观察池。`;
+  if (mode === "position") return `${source} 选中后会带入真实持仓编辑行；请再填写数量和成本，字段修改后自动保存。`;
+  if (mode === "transaction") return `${source} 选中后会带回当前交易表单，保留已经填写的数量、价格和备注。`;
+  return `${source} 选中后会立即加入并保存至当前观察池。`;
 }
 
 function isExistingInstrument(symbol) {
@@ -393,26 +396,43 @@ async function addWatchInstrument(item) {
   await saveMarket({ successMessage: `${item.name} 已加入并保存至${marketLabel[state.market]}观察池` });
 }
 
+function addPositionInstrument(item) {
+  const existing = isExistingInstrument(item.symbol);
+  if (existing.inPositions) { toast(`${item.symbol} 已在真实持仓中`); return; }
+  closeModal();
+  state.marketData.positions.push({ symbol: item.symbol, name: item.name, quantity: "", cost: "", close: "", market_value: "", intraday_plan: "" });
+  renderMarketEditor();
+  const row = document.querySelector(`#position-editor tr[data-index="${state.marketData.positions.length - 1}"]`);
+  row?.querySelector('[data-field="quantity"]')?.focus();
+  toast(`已带入 ${item.name}（${item.symbol}）；请填写数量和成本，字段修改后自动保存`);
+}
+
 function selectResearchInstrument(item) {
   $("#analysis-target").value = `${item.symbol} / ${item.name}`;
   closeModal();
   toast(`已选择 ${item.name}（${item.symbol}）作为研究标的`);
 }
 
-async function selectInstrument(mode, item) {
+function selectTransactionInstrument(item, transactionDraft = {}) {
+  showTransactionModal({ ...transactionDraft, existing_symbol: "", symbol: item.symbol, name: item.name });
+}
+
+async function selectInstrument(mode, item, context = {}) {
   if (mode === "research") selectResearchInstrument(item);
+  else if (mode === "position") addPositionInstrument(item);
+  else if (mode === "transaction") selectTransactionInstrument(item, context.transactionDraft);
   else await addWatchInstrument(item);
 }
 
-function renderInstrumentResults(results, provider, mode) {
+function renderInstrumentResults(results, provider, mode, context = {}) {
   const target = $("#instrument-search-results");
   if (!results.length) {
     target.innerHTML = `<div class="instrument-search-empty">没有找到匹配标的。可尝试完整名称、代码，或改为手动填写。</div>`;
     return;
   }
-  const action = mode === "research" ? "选择为研究标的" : "选择一个标的加入观察池";
+  const action = mode === "research" ? "选择为研究标的" : mode === "position" ? "选择一个标的填入真实持仓" : mode === "transaction" ? "选择一个标的带回交易表单" : "选择一个标的加入观察池";
   target.innerHTML = `<p class="instrument-search-source">${escapeHtml(provider)} · ${action}</p>${results.map((item) => `<button type="button" class="instrument-result" data-instrument-symbol="${escapeHtml(item.symbol)}" data-instrument-name="${escapeHtml(item.name)}"><span><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.exchange || "—")}</small></span><code>${escapeHtml(item.symbol)}</code><i>${mode === "research" ? "→" : "+"}</i></button>`).join("")}`;
-  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => { void selectInstrument(mode, { symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName }); }));
+  target.querySelectorAll("[data-instrument-symbol]").forEach((button) => button.addEventListener("click", () => { void selectInstrument(mode, { symbol: button.dataset.instrumentSymbol, name: button.dataset.instrumentName }, context); }));
 }
 
 async function submitInstrumentSearch(event) {
@@ -428,7 +448,7 @@ async function submitInstrumentSearch(event) {
     const market = form.dataset.market || state.market;
     const mode = form.dataset.mode || "watch";
     const result = await api(`/api/instruments/search?market=${encodeURIComponent(market)}&q=${encodeURIComponent(term)}`);
-    renderInstrumentResults(result.results || [], result.provider || "公开证券目录", mode);
+    renderInstrumentResults(result.results || [], result.provider || "公开证券目录", mode, state.instrumentSearch || {});
   } catch (error) {
     $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty error">${escapeHtml(error.message)}。你仍可手动填写。</div>`;
   } finally {
@@ -437,36 +457,41 @@ async function submitInstrumentSearch(event) {
   }
 }
 
-function showManualInstrumentForm(mode, market) {
-  const action = mode === "research" ? "设为研究标的" : "加入编辑区";
+function showManualInstrumentForm(mode, market, context = {}) {
+  const action = mode === "research" ? "设为研究标的" : mode === "position" ? "填入真实持仓" : mode === "transaction" ? "带回交易表单" : "加入编辑区";
   $("#instrument-search-body").innerHTML = `<form id="manual-instrument-form" class="modal-form"><label>代码<input name="symbol" required placeholder="${market === "a-share" ? "例如：601398" : "例如：AAPL"}" /></label><label>名称<input name="name" required placeholder="例如：工商银行 / Apple Inc." /></label><p class="modal-footnote full">手动录入不会校验证券代码；请确认市场和代码正确。</p><div class="modal-actions"><button type="button" class="outline-button" id="back-to-search">返回搜索</button><button class="primary-button" type="submit">${action}</button></div></form>`;
-  $("#back-to-search").addEventListener("click", () => showInstrumentSearchModal({ mode, market }));
+  $("#back-to-search").addEventListener("click", () => showInstrumentSearchModal({ mode, market, transactionDraft: context.transactionDraft }));
   $("#manual-instrument-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
-    selectInstrument(mode, { symbol: String(data.symbol).trim().toUpperCase(), name: String(data.name).trim() });
+    selectInstrument(mode, { symbol: String(data.symbol).trim().toUpperCase(), name: String(data.name).trim() }, context);
   });
 }
 
-function showInstrumentSearchModal({ mode = "watch", market = state.market } = {}) {
+function showInstrumentSearchModal({ mode = "watch", market = state.market, transactionDraft = null } = {}) {
   const marketName = marketLabel[market];
-  const title = mode === "research" ? `选择${marketName}研究标的` : `添加${marketName}观察标的`;
+  const title = mode === "research" ? `选择${marketName}研究标的` : mode === "position" ? `新增${marketName}真实持仓` : mode === "transaction" ? `查询${marketName}交易标的` : `添加${marketName}观察标的`;
   const placeholder = market === "a-share" ? "例如：工商银行、GSYH、601398" : "例如：Apple、AAPL";
+  state.instrumentSearch = { mode, market, transactionDraft };
   openModal(`<div class="modal-head"><p class="kicker">INSTRUMENT LOOKUP</p><h2>${title}</h2><p>${instrumentSearchCopy(market, mode)}</p></div><div id="instrument-search-body"><form id="instrument-search-form" class="instrument-search-form" data-mode="${mode}" data-market="${market}"><input name="query" autocomplete="off" autofocus placeholder="${placeholder}" /><button class="primary-button" type="submit">搜索</button></form><div id="instrument-search-results" class="instrument-search-results"><div class="instrument-search-empty">输入名称或代码开始搜索。</div></div><div class="modal-actions"><button type="button" class="outline-button" id="manual-instrument">手动填写</button><button type="button" class="outline-button" data-modal-cancel>取消</button></div></div>`);
   $("#instrument-search-form").addEventListener("submit", submitInstrumentSearch);
-  $("#manual-instrument").addEventListener("click", () => showManualInstrumentForm(mode, market));
+  $("#manual-instrument").addEventListener("click", () => showManualInstrumentForm(mode, market, state.instrumentSearch || {}));
   $("#instrument-search-form").elements.query.focus();
 }
 
-function showTransactionModal() {
+function showTransactionModal(draft = {}) {
   const existing = state.marketData?.positions || [];
-  const options = existing.map((position) => `<option value="${escapeHtml(position.symbol || "")}" data-name="${escapeHtml(position.name || "")}">${escapeHtml(position.symbol || "")} · ${escapeHtml(position.name || "")}</option>`).join("");
+  const selectedExisting = String(draft.existing_symbol || "").trim().toUpperCase();
+  const options = existing.map((position) => {
+    const symbol = String(position.symbol || "").trim().toUpperCase();
+    return `<option value="${escapeHtml(position.symbol || "")}" data-name="${escapeHtml(position.name || "")}"${symbol === selectedExisting ? " selected" : ""}>${escapeHtml(position.symbol || "")} · ${escapeHtml(position.name || "")}</option>`;
+  }).join("");
   const isAShare = state.market === "a-share";
   const quantityMin = isAShare ? "100" : "1";
   const quantityStep = isAShare ? "100" : "1";
   const quantityHelp = isAShare ? "A 股每笔按 100 股起、100 股递增" : "美股按整股记录";
   const priceStep = isAShare ? "0.001" : "0.01";
-  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing"><option value="">手动填写新标的</option>${options}</select><small>选择已有持仓会带入最新价快照；仍可手动改为实际成交价。</small></label><label>代码<input name="symbol" required placeholder="例如：601398 / AAPL" /></label><label>名称<input name="name" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="${quantityMin}" step="${quantityStep}" placeholder="${quantityMin}" required /><small>${quantityHelp}</small></label><label>成交价<input name="price" type="number" min="${priceStep}" step="${priceStep}" placeholder="选择标的后自动带入" required /><small>取最近保存的行情快照，可手动修改。</small></label><label>手续费<input name="fees" type="number" min="0" step="0.01" value="0" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${localDateTime()}" /></label><label class="full">备注<input name="note" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
+  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy"${draft.side === "buy" || !draft.side ? " selected" : ""}>买入</option><option value="sell"${draft.side === "sell" ? " selected" : ""}>卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing" name="existing_symbol"><option value="">手动填写新标的</option>${options}</select><small>选择已有持仓会带入最新价快照；选择“手动填写”后可直接输入，或点击下方“查询标的”。</small></label><label>代码<span class="input-with-action"><input name="symbol" required value="${escapeHtml(draft.symbol || "")}" placeholder="例如：601398 / AAPL" /><button id="search-transaction-instrument" class="outline-button compact" type="button">查询标的</button></span></label><label>名称<input name="name" value="${escapeHtml(draft.name || "")}" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="${quantityMin}" step="${quantityStep}" value="${escapeHtml(draft.quantity || "")}" placeholder="${quantityMin}" required /><small>${quantityHelp}</small></label><label>成交价<input name="price" type="number" min="${priceStep}" step="${priceStep}" value="${escapeHtml(draft.price || "")}" placeholder="选择标的后自动带入" required /><small>取最近保存的行情快照，可手动修改。</small></label><label>手续费<input name="fees" type="number" min="0" step="0.01" value="${escapeHtml(draft.fees ?? "0")}" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${escapeHtml(draft.traded_at || localDateTime())}" /></label><label class="full">备注<input name="note" value="${escapeHtml(draft.note || "")}" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
   const fillLatestPrice = (symbol) => {
     const normalized = String(symbol || "").trim().toUpperCase();
     if (!normalized) return;
@@ -478,11 +503,20 @@ function showTransactionModal() {
   };
   $("#transaction-existing").addEventListener("change", (event) => {
     const option = event.target.selectedOptions[0];
-    if (!option?.value) return;
     const form = $("#transaction-form");
+    if (!option?.value) {
+      form.elements.symbol.value = "";
+      form.elements.name.value = "";
+      form.elements.symbol.focus();
+      return;
+    }
     form.elements.symbol.value = option.value;
     form.elements.name.value = option.dataset.name || "";
     fillLatestPrice(option.value);
+  });
+  $("#search-transaction-instrument").addEventListener("click", () => {
+    const transactionDraft = Object.fromEntries(new FormData($("#transaction-form")).entries());
+    showInstrumentSearchModal({ mode: "transaction", market: state.market, transactionDraft });
   });
   $("#transaction-form").elements.symbol.addEventListener("change", (event) => fillLatestPrice(event.target.value));
   $("#transaction-form").addEventListener("submit", submitTransaction);
@@ -492,6 +526,7 @@ async function submitTransaction(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const payload = Object.fromEntries(new FormData(form));
+  delete payload.existing_symbol;
   payload.market = state.market;
   const submit = form.querySelector('button[type="submit"]');
   submit.disabled = true;
@@ -972,7 +1007,7 @@ async function loadAll() {
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
 document.querySelectorAll(".market-tab").forEach((button) => button.addEventListener("click", () => { state.market = button.dataset.market; document.querySelectorAll(".market-tab").forEach((node) => node.classList.toggle("active", node === button)); loadMarket(); }));
-$("#add-position").addEventListener("click", () => { state.marketData.positions.push({ symbol: "", name: "", quantity: "", cost: "", close: "", market_value: "" }); renderMarketEditor(); toast("填写持仓字段并离开输入框后会自动保存"); });
+$("#add-position").addEventListener("click", () => showInstrumentSearchModal({ mode: "position", market: state.market }));
 $("#add-watch").addEventListener("click", showInstrumentSearchModal);
 $("#record-transaction").addEventListener("click", showTransactionModal);
 $("#analysis-form").addEventListener("submit", startAnalysis);
