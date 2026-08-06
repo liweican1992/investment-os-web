@@ -635,6 +635,24 @@ async function loadAnalysisPreflight(payload, refreshQuotes) {
   showPreflight(payload, preflight);
 }
 
+function showCloseReviewSessionChoice(payload, preflight) {
+  const market = payload.market;
+  const label = marketLabel[market] || market;
+  const notice = escapeHtml(preflight.market_session?.notice || `${label}处于常规交易时段；如需判断当前持仓异动，建议使用盘中分析。`);
+  openModal(`<div class="modal-head"><p class="kicker">MARKET SESSION</p><h2>${label}当前正在交易</h2><p>${notice}</p></div><p class="modal-footnote">盘中分析更适合判断当前持仓异动；如果你仍需要收盘复盘，可以继续，系统不会阻止你的选择。选择后才会刷新行情。</p><div class="modal-actions"><button id="continue-close-review" class="outline-button">仍按收盘复盘</button><button id="switch-to-intraday" class="primary-button">切换为盘中分析</button></div>`);
+  $("#switch-to-intraday").addEventListener("click", () => {
+    $("#analysis-type").value = "intraday";
+    updateAnalysisForm();
+    const intradayPayload = { ...payload, analysis_type: "intraday", network_supplement: false };
+    closeModal();
+    void loadAnalysisPreflight(intradayPayload, true).catch((error) => toast(error.message));
+  });
+  $("#continue-close-review").addEventListener("click", () => {
+    closeModal();
+    void loadAnalysisPreflight(payload, true).catch((error) => toast(error.message));
+  });
+}
+
 function showIntradaySessionChoice(payload, preflight) {
   const market = payload.market;
   const label = marketLabel[market] || market;
@@ -661,6 +679,13 @@ async function startAnalysis(event) {
     const analysisType = $("#analysis-type").value;
     const isResearch = analysisType === "research";
     const payload = { market: $("#analysis-market").value, analysis_type: analysisType, target: isResearch ? $("#analysis-target").value.trim() : "", notes: isResearch ? $("#analysis-notes").value.trim() : "", research_mode: isResearch ? $("#research-mode").value : "", network_supplement: analysisType === "close-review" && $("#close-review-network").checked };
+    if (analysisType === "close-review") {
+      const sessionPreflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify(payload) });
+      if (sessionPreflight.market_session?.recommended_analysis_type === "intraday") {
+        showCloseReviewSessionChoice(payload, sessionPreflight);
+        return;
+      }
+    }
     if (analysisType === "intraday") {
       const sessionPreflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify(payload) });
       if (sessionPreflight.market_session?.requires_intraday_confirmation) {

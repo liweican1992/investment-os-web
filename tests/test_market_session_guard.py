@@ -21,6 +21,33 @@ class MarketSessionGuardTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_a_share_regular_session_recommends_intraday(self):
+        session = server.market_session_state(
+            "a-share",
+            datetime(2026, 8, 6, 10, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+
+        self.assertEqual(session["phase"], "regular")
+        self.assertEqual(session["recommended_analysis_type"], "intraday")
+
+    def test_us_regular_session_recommends_intraday(self):
+        session = server.market_session_state(
+            "us",
+            datetime(2026, 8, 5, 11, 0, tzinfo=ZoneInfo("America/New_York")),
+        )
+
+        self.assertEqual(session["phase"], "regular")
+        self.assertEqual(session["recommended_analysis_type"], "intraday")
+
+    def test_a_share_lunch_break_does_not_recommend_intraday(self):
+        session = server.market_session_state(
+            "a-share",
+            datetime(2026, 8, 6, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+
+        self.assertEqual(session["phase"], "off-hours")
+        self.assertIsNone(session["recommended_analysis_type"])
+
     def test_a_share_post_close_recommends_close_review(self):
         session = server.market_session_state(
             "a-share",

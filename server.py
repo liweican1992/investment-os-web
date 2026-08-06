@@ -177,7 +177,13 @@ def market_session_state(market: str, at: datetime | None = None) -> dict[str, A
         return {**base, "phase": "non-trading-day", "notice": f"{config['label']}当前处于周末；实际开市状态仍以最新行情快照为准。"}
     sessions = config["sessions"]
     if any(start <= minute_of_day < end for start, end in sessions):
-        return {**base, "phase": "regular", "is_regular_session": True, "notice": f"{config['label']}处于常规交易时段。"}
+        return {
+            **base,
+            "phase": "regular",
+            "is_regular_session": True,
+            "recommended_analysis_type": "intraday",
+            "notice": f"{config['label']}处于常规交易时段；如需判断当前持仓异动，建议使用盘中分析。",
+        }
     close_minute = sessions[-1][1]
     if minute_of_day >= close_minute:
         return {
