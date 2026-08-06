@@ -1015,6 +1015,70 @@ def materialize_discipline_draft_report(run_dir: Path | None, record: dict[str, 
     return result_path
 
 
+INTRADAY_REPORT_FIELD_LABELS = {
+    "thesis": "观察池研究假设",
+    "entry_condition": "首笔条件",
+    "pause_condition": "暂停条件",
+    "intraday_plan": "持仓纪律",
+}
+INTRADAY_EMPTY_WATCHLIST_NOTICE = "观察池目前都没有设置明确条件，因此本次不判断是否到达操作位置；有明显波动的标的仍需等待可核验事件，继续观察。"
+
+
+def _intraday_watchlist_items(context: Any) -> list[dict[str, Any]]:
+    market_data = context.get("market_data") if isinstance(context, dict) else {}
+    watchlist = market_data.get("watchlist") if isinstance(market_data, dict) else []
+    return [item for item in watchlist if isinstance(item, dict)] if isinstance(watchlist, list) else []
+
+
+def _intraday_has_structured_watchlist_conditions(context: Any) -> bool:
+    return any(
+        str(item.get(field) or "").strip()
+        for item in _intraday_watchlist_items(context)
+        for field in ("entry_condition", "pause_condition")
+    )
+
+
+def _replace_empty_intraday_watchlist_section(content: str) -> str:
+    pattern = re.compile(r"(?ms)^(##[ \t]+观察池例外[ \t]*)\n.*?(?=^##[ \t]+|\Z)")
+    return pattern.sub(
+        lambda match: f"{match.group(1)}\n\n{INTRADAY_EMPTY_WATCHLIST_NOTICE}\n\n",
+        content,
+        count=1,
+    )
+
+
+def normalize_analysis_report_text(content: str, analysis_type: str, context: dict[str, Any]) -> str:
+    """Make only intraday's user-facing report language deterministic and readable."""
+    if analysis_type != "intraday":
+        return content
+    normalized = content
+    for field, label in INTRADAY_REPORT_FIELD_LABELS.items():
+        normalized = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(field)}(?![A-Za-z0-9_])", label, normalized)
+    normalized = normalized.replace("research-sources.md", "分析档案中的来源记录")
+    watchlist = _intraday_watchlist_items(context)
+    if watchlist and not _intraday_has_structured_watchlist_conditions(context):
+        normalized = _replace_empty_intraday_watchlist_section(normalized)
+    return normalized
+
+
+def normalize_intraday_report_file(run_dir: Path, context: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a completed intraday result, retaining the first raw Markdown copy only when changed."""
+    result_path = run_dir / "result.md"
+    audit = {"applied": False, "original_file": None}
+    if not result_path.is_file():
+        return audit
+    original = result_path.read_text(encoding="utf-8", errors="replace")
+    normalized = normalize_analysis_report_text(original, "intraday", context)
+    if normalized == original:
+        return audit
+    original_path = run_dir / "result.original.md"
+    with WRITE_LOCK:
+        if not original_path.exists():
+            original_path.write_text(original, encoding="utf-8")
+        result_path.write_text(normalized, encoding="utf-8")
+    return {"applied": True, "original_file": original_path.name}
+
+
 def position_plan_versions(position: dict[str, Any]) -> list[dict[str, Any]]:
     values = position.get("intraday_plan_versions")
     return [dict(value) for value in values if isinstance(value, dict)] if isinstance(values, list) else []
@@ -2508,17 +2572,17 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 4. 对冻结行情中绝对涨跌达到 3% 的真实持仓，必须按 `$news-pulse` 核验公司/发行方、监管、行业和市场情绪四类可能原因；价格变化本身不是原因。ETF 必须研究跟踪指数、发行方资料和主要传导链路，不套用公司公告模板。
 5. 对观察池，只在接近已有触发/暂停条件、出现可核验事件或波动足以要求重审时列入；未获得可核验资料不能声称条件已触发或未触发。
 
-盘中正文协议：必须先读取 `market_data.intraday_action_context`。它只由本次冻结的持仓、观察池、行情快照派生；其中 `intraday_plan` 是用户维护的条件，不能读取旧报告、旧对话或模型记忆补造。
+盘中正文协议：必须先读取 `market_data.intraday_action_context`。它只由本次冻结的持仓、观察池、行情快照派生；其中 `intraday_plan` 是用户维护的持仓纪律输入，正文统一称为“持仓纪律”，不能读取旧报告、旧对话或模型记忆补造。
 
 完整 Markdown 必须写入 `{archive_file}`，目标约 1,200–1,800 个中文字符、最多两张紧凑表，固定顺序：
 1. `## 盘中结论`：最多两句，说明市场结构、是否有事件改变原有纪律；没有则明确“未见改变纪律的可核验新信息”。
 2. `## 市场与组合`：一至两句，只列影响真实组合的指数/风格分化、冻结组合日内估值与变动；相邻昨收不完整时明确不能计算。
-3. `## 全部持仓行动卡`：一张表覆盖全部真实持仓，列为“标的｜盘中快照｜当前纪律｜收盘前验证”。只引用冻结现价、涨跌和存在的高低价/量能。当前纪律优先引用 `intraday_plan`；为空必须写“未配置持仓纪律，不从价格反推动作”。不得漏项。
-4. `## 观察池例外`：最多三项，只列接近已写条件、可核验事件或需要重审的标的；其余合并一句。结构化条件为空时明确“未配置条件”，不能把研究假设自动翻译成交易动作。
+3. `## 全部持仓行动卡`：一张表覆盖全部真实持仓，列为“标的｜盘中快照｜当前纪律｜收盘前验证”。只引用冻结现价、涨跌和存在的高低价/量能。当前纪律统一称为“持仓纪律”；为空必须写“未配置持仓纪律，不从价格反推动作”。不得漏项。
+4. `## 观察池例外`：最多三项，只列有正式结构化条件、可核验事件或需要重审的标的；其余合并一句。只有结构化首笔条件或暂停条件非空且有冻结价格时，才可比较研究区、暂停线或触发条件。若本次所有观察池结构化条件都为空，必须写：“观察池目前都没有设置明确条件，因此本次不判断是否到达操作位置；有明显波动的标的仍需等待可核验事件，继续观察。”不得把研究假设中的历史价格数字当正式条件。
 5. `## 今天明确不做`：最多两条，写明未核验前不追涨、不补仓、不因噪声改变计划等条件化约束；不提供交易指令。
-6. `## 数据提示`：一行说明冻结时间、行情来源及一个会影响结论的关键缺口，完整来源见 `research-sources.md`。
+6. `## 数据提示`：一行说明冻结时间、行情来源及一个会影响结论的关键缺口，可写“完整来源见分析档案中的来源记录”，不要把 `research-sources.md` 作为面向普通用户的解释。
 
-不要将“事实／判断／待验证”机械拆成重复段落；来源清单、失败请求、完整快照和检索过程仅写入任务档案。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。报告末尾附“仅供个人研究，不构成投资建议”。"""
+报告正文不得出现裸字段名 `thesis`、`entry_condition`、`pause_condition`、`intraday_plan`；统一使用“观察池研究假设”“首笔条件”“暂停条件”“持仓纪律”。不要将“事实／判断／待验证”机械拆成重复段落；来源清单、失败请求、完整快照和检索过程仅写入任务档案。最终聊天回复只提供一句交付摘要，不能覆盖完整报告。报告末尾附“仅供个人研究，不构成投资建议”。"""
     if record["market"] == "a-share" and record["analysis_type"] == "close-review":
         network_instruction = f"""
 本次已明确启用“联网补充复盘”。在不改变任何冻结事实的前提下，可联网查询公告、新闻和行业背景；每一条用于判断的外部资料必须记录 URL、访问或披露时间、来源与核验状态，并写入 `{research_sources_file or context_file.with_name('research-sources.md')}`。只有该资料会改变某一持仓、观察池或下一交易日纪律时，才可写入正文；与本次组合无直接行动关联的宏观摘要不得凑数。报告另设“联网补充（非冻结事实）”小节，明确它们不能替换持仓、成本、价格、市值和指数。不得上传本机文件、完整持仓、账户或其他敏感信息。
@@ -2688,6 +2752,7 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
             # the server is restarted in that narrow state, preserve the valid
             # archive instead of incorrectly marking the completed run failed.
             if result_path and '"type":"turn.completed"' in events:
+                report_normalization = normalize_intraday_report_file(run_dir, read_json(run_dir / "context.json", {})) if record.get("analysis_type") == "intraday" else {"applied": False, "original_file": None}
                 execution_path = run_dir / "execution.json"
                 execution = read_json(execution_path, {})
                 execution.update({"status": "completed", "exit_code": 0, "completed_at": now(), "recovered_after_restart": True})
@@ -2700,6 +2765,10 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
                 })
                 with WRITE_LOCK:
                     write_json(execution_path, execution)
+                    if report_normalization["applied"]:
+                        result_meta = read_json(run_dir / "result-meta.json", {})
+                        result_meta["report_normalization"] = report_normalization
+                        write_json(run_dir / "result-meta.json", result_meta)
                     write_json(run_dir / "record.json", record)
                 continue
             record.update({
@@ -2740,6 +2809,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     result_meta_path = run_dir / "result-meta.json"
     research_sources_path = run_dir / "research-sources.md"
     profile_path = run_dir / "stock-profile.json"
+    report_normalization = {"applied": False, "original_file": None}
     record["status"] = "running"
     record["started_at"] = now()
     record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据冻结持仓、生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else f"正在执行本机{'联网补充的' if record.get('network_supplement') else ''}{'A 股' if record['market'] == 'a-share' else '美股'}持仓收盘复盘 Skill。" if record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
@@ -2800,6 +2870,8 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             materialize_discipline_draft_report(run_dir, record_for_render)
         if not result_path.exists():
             raise RuntimeError(f"Codex 已完成，但未按归档契约写入完整报告：{result_path.name}。可使用同一冻结输入重新生成。")
+        if record.get("analysis_type") == "intraday":
+            report_normalization = normalize_intraday_report_file(run_dir, read_json(context_path, {}))
         completed_detail = "联网晨报已完成，新闻、公告、日历与来源留痕已随输入快照归档。" if record["analysis_type"] == "morning" else "盘中异动分析已完成，冻结行情、来源留痕与行动清单已归档。" if record["analysis_type"] == "intraday" else "候选行动卡已归档；请在标的档案审阅并手动采用。" if record["analysis_type"] == "discipline-draft" else f"{'A 股' if record['market'] == 'a-share' else '美股'}持仓收盘复盘 Skill 已完成，结果、输入快照与执行记录已归档。" if record["analysis_type"] == "close-review" else "分析完成，结果与输入快照已归档。"
         if record.get("profile_requested"):
             profile, profile_error = validate_stock_profile(read_json(profile_path, None), str(record.get("instrument_key", "")), str(record.get("id", "")))
@@ -2847,6 +2919,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             "research_sources": research_sources,
             "error_summary": error_summary,
             "result_file": record.get("result_file"),
+            "report_normalization": report_normalization,
             "created_at": now(),
         }
         if record.get("profile_requested"):
