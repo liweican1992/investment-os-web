@@ -70,9 +70,12 @@ def executable_path(value: str) -> Path | None:
         return None
     candidate = Path(value).expanduser()
     if candidate.is_file():
-        return candidate.resolve()
+        return candidate.parent.resolve() / candidate.name
     located = shutil.which(value)
-    return Path(located).resolve() if located else None
+    if not located:
+        return None
+    located_path = Path(located).expanduser()
+    return located_path.parent.resolve() / located_path.name
 
 
 def openbb_runtime_check(executable: str | Path) -> tuple[bool, str]:
@@ -180,9 +183,15 @@ def configure_openbb(workspace: Path, python_path: Path, port: int = 6900, *, ma
     config_path = workspace / "workspace.yaml"
     document = read_json(config_path, {"format": "investment-os/workspace-v1"})
     services = document.get("services") if isinstance(document.get("services"), dict) else {}
+    # Keep the virtual-environment entry point instead of resolving its Python
+    # symlink to the base interpreter.  Resolving that symlink silently drops
+    # the venv's site-packages and makes a correctly installed OpenBB runtime
+    # look unavailable to the web service.
+    expanded_python = python_path.expanduser()
+    configured_python = expanded_python.parent.resolve() / expanded_python.name
     service = {
-        "python": str(python_path.resolve()),
-        "cwd": str(python_path.resolve().parent.parent),
+        "python": str(configured_python),
+        "cwd": str(configured_python.parent.parent),
         "port": port,
         "managed": managed,
     }

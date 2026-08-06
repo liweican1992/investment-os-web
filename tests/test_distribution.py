@@ -57,6 +57,31 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue(document["services"]["openbb"]["managed"])
         self.assertEqual(document["services"]["openbb"]["managed_by"], "investment-os/setup-local.py")
 
+    def test_configure_openbb_preserves_virtual_environment_python_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "workspace"
+            workspace.mkdir()
+            runtime_python = Path(temporary) / "app" / ".runtime" / "openbb" / "bin" / "python"
+            runtime_python.parent.mkdir(parents=True)
+            runtime_python.symlink_to(Path(sys.executable))
+
+            setup.configure_openbb(workspace, runtime_python)
+            document = json.loads((workspace / "workspace.yaml").read_text(encoding="utf-8"))
+
+        expected_python = runtime_python.parent.resolve() / runtime_python.name
+        self.assertEqual(document["services"]["openbb"]["python"], str(expected_python))
+        self.assertEqual(document["services"]["openbb"]["cwd"], str(expected_python.parent.parent))
+
+    def test_executable_path_preserves_virtual_environment_python_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_python = Path(temporary) / "openbb" / "bin" / "python"
+            runtime_python.parent.mkdir(parents=True)
+            runtime_python.symlink_to(Path(sys.executable))
+
+            detected = setup.executable_path(str(runtime_python))
+
+        self.assertEqual(detected, runtime_python.parent.resolve() / runtime_python.name)
+
     def test_setup_reuses_a_verified_workspace_openbb_runtime_without_installing(self):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary) / "workspace"
