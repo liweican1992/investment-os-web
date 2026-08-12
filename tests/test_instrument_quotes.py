@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import json
 import sys
 import tempfile
 import unittest
@@ -47,6 +49,48 @@ class InstrumentQuoteTests(unittest.TestCase):
     def test_quote_rejects_an_invalid_symbol_before_contacting_a_provider(self):
         with self.assertRaisesRegex(ValueError, "代码格式"):
             server.fetch_instrument_quote(self.paths, "a-share", "not-a-stock")
+
+    def test_yahoo_quote_as_of_tracks_last_valid_close_when_series_contains_null(self):
+        timestamps = [
+            int(datetime(2026, 8, 9, 20, 0, tzinfo=timezone.utc).timestamp()),
+            int(datetime(2026, 8, 10, 1, 0, tzinfo=timezone.utc).timestamp()),
+            int(datetime(2026, 8, 11, 1, 0, tzinfo=timezone.utc).timestamp()),
+            int(datetime(2026, 8, 12, 1, 0, tzinfo=timezone.utc).timestamp()),
+        ]
+        result = {
+            "meta": {"exchangeTimezoneName": "America/New_York"},
+            "timestamp": timestamps,
+            "indicators": {"quote": [{"close": [100.0, None, 102.0, 103.0]}]},
+        }
+
+        quote = server.yahoo_chart_quote(result)
+
+        self.assertEqual(quote["close"], 103.0)
+        self.assertEqual(quote["previous_close"], 102.0)
+        self.assertEqual(quote["as_of"], "2026-08-11")
+
+    def test_openbb_quote_preserves_last_valid_row_date(self):
+        payload = {
+            "provider": "yfinance",
+            "results": [
+                {"close": 100.0, "date": "2026-08-09T00:00:00"},
+                {"close": None, "date": "2026-08-10T00:00:00"},
+                {"close": 102.0, "datetime": "2026-08-11T23:00:00Z"},
+            ],
+        }
+
+        class FakeResponse:
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+        with mock.patch.object(server, "openbb_service_config", return_value={"url": "http://openbb"}), \
+             mock.patch.object(server, "probe_openbb_api", return_value={"running": True}), \
+             mock.patch.object(server, "urlopen", return_value=FakeResponse()):
+            quote = server.openbb_us_historical_quote(self.paths, "/api/v1/index/price/historical", "^VIX")
+
+        self.assertEqual(quote["close"], 102.0)
+        self.assertEqual(quote["previous_close"], 100.0)
+        self.assertEqual(quote["as_of"], "2026-08-11")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import copy
 from html import escape
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -22,7 +23,7 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,6 +40,7 @@ PUBLIC_ASSETS = {
     "/index.html": (APP_ROOT / "index.html", "text/html; charset=utf-8"),
     "/app.js": (APP_ROOT / "app.js", "text/javascript; charset=utf-8"),
     "/styles.css": (APP_ROOT / "styles.css", "text/css; charset=utf-8"),
+    "/macro-context.css": (APP_ROOT / "macro-context.css", "text/css; charset=utf-8"),
     "/report-links.css": (APP_ROOT / "report-links.css", "text/css; charset=utf-8"),
     "/market-snapshot.css": (APP_ROOT / "market-snapshot.css", "text/css; charset=utf-8"),
 }
@@ -79,6 +81,34 @@ ANALYSIS_WORKER_LOCK = threading.Lock()
 ANALYSIS_WORKER_COUNT = 0
 DEFAULT_ANALYSIS_CONCURRENCY = 2
 MAX_ANALYSIS_CONCURRENCY = 4
+DEFAULT_DEEP_RESEARCH_TIMEOUT_SECONDS = 3600
+DEFAULT_STANDARD_ANALYSIS_TIMEOUT_SECONDS = 1800
+DEEP_RESEARCH_TIMEOUT_ENV = "INVESTMENT_OS_DEEP_RESEARCH_TIMEOUT_SECONDS"
+STANDARD_ANALYSIS_TIMEOUT_ENV = "INVESTMENT_OS_ANALYSIS_TIMEOUT_SECONDS"
+MACRO_CONTEXT_SCHEMA = "investment-os/macro-context-v1"
+MACRO_INDICATOR_KEYS = ("us10y", "us10y2y", "cn10y", "vix", "dxy", "cny", "gold", "wti")
+MACRO_INDICATOR_SPECS = {
+    "us10y": {"label": "美国 10 年期国债", "group": "liquidity", "unit": "%"},
+    "us10y2y": {"label": "美国 10Y-2Y 利差", "group": "liquidity", "unit": "百分点"},
+    "cn10y": {"label": "中国 10 年期国债", "group": "liquidity", "unit": "%"},
+    "vix": {"label": "VIX", "group": "risk", "unit": "指数"},
+    "dxy": {"label": "美元指数", "group": "risk", "unit": "指数"},
+    "cny": {"label": "美元兑人民币", "group": "cross-market", "unit": "人民币/美元"},
+    "gold": {"label": "黄金", "group": "cross-market", "unit": "美元/盎司"},
+    "wti": {"label": "WTI 原油", "group": "cross-market", "unit": "美元/桶"},
+}
+MACRO_MARKET_QUOTE_SPECS = {
+    "vix": {"symbol": "^VIX", "endpoint": "/api/v1/index/price/historical"},
+    "dxy": {"symbol": "DX-Y.NYB", "endpoint": "/api/v1/index/price/historical"},
+    "cny": {"symbol": "CNY=X", "endpoint": "/api/v1/currency/price/historical"},
+    "gold": {"symbol": "GC=F", "endpoint": "/api/v1/commodity/price/historical"},
+    "wti": {"symbol": "CL=F", "endpoint": "/api/v1/commodity/price/historical"},
+}
+MACRO_TREASURY_COLUMNS = {
+    "us2y": "EMG00001306",
+    "us10y": "EMG00001310",
+    "cn10y": "EMM00166466",
+}
 EXECUTION_PROFILE_CACHE: dict[str, Any] = {}
 EXECUTION_PROFILE_CHECKED_AT = 0.0
 OPENBB_STATUS_CACHE: dict[str, Any] = {}
@@ -141,6 +171,18 @@ def now() -> str:
 
 def today() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
+def analysis_timeout_seconds(record: dict[str, Any], environ: dict[str, str] | None = None) -> int:
+    is_deep_research = record.get("analysis_type") == "research" and record.get("research_mode") == "deep"
+    default_seconds = DEFAULT_DEEP_RESEARCH_TIMEOUT_SECONDS if is_deep_research else DEFAULT_STANDARD_ANALYSIS_TIMEOUT_SECONDS
+    environment_name = DEEP_RESEARCH_TIMEOUT_ENV if is_deep_research else STANDARD_ANALYSIS_TIMEOUT_ENV
+    raw_value = (os.environ if environ is None else environ).get(environment_name)
+    try:
+        configured_seconds = int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return default_seconds
+    return configured_seconds if configured_seconds > 0 else default_seconds
 
 
 def market_session_state(market: str, at: datetime | None = None) -> dict[str, Any]:
@@ -226,6 +268,237 @@ def workspace_paths(workspace: Path) -> dict[str, Path]:
         "logs": workspace / "logs",
         "research_memory": workspace / "research-memory",
     }
+
+
+def macro_context_path(paths: dict[str, Path]) -> Path:
+    return paths["market_data"] / "macro" / "latest.json"
+
+
+def read_macro_context(paths: dict[str, Path]) -> dict[str, Any] | None:
+    snapshot = read_json(macro_context_path(paths), None)
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != MACRO_CONTEXT_SCHEMA:
+        return None
+    return copy.deepcopy(snapshot)
+
+
+def _macro_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _macro_indicator_update(key: str, value: Any = None, *, change: Any = None, change_pct: Any = None, as_of: Any = None, provider: str = "", status: str = "valid", fallback_reason: Any = None, error: Any = None) -> dict[str, Any]:
+    spec = MACRO_INDICATOR_SPECS[key]
+    return {
+        "key": key,
+        "label": spec["label"],
+        "group": spec["group"],
+        "value": _macro_number(value),
+        "unit": spec["unit"],
+        "change": _macro_number(change),
+        "change_pct": _macro_number(change_pct),
+        "as_of": str(as_of or "") or None,
+        "provider": str(provider or "") or None,
+        "status": status if status in {"valid", "stale", "missing"} else "missing",
+        "fallback_reason": str(fallback_reason or "") or None,
+        "error": str(error or "") or None,
+    }
+
+
+def _macro_date(value: Any) -> str | None:
+    text = str(value or "").strip()
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})(?:[ T].*)?$", text)
+    if not match:
+        return None
+    date_text = match.group(1)
+    try:
+        datetime.strptime(date_text, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return date_text
+
+
+def parse_eastmoney_treasury_yield(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    result = payload.get("result") if isinstance(payload, dict) else None
+    rows = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("东方财富利率接口未返回数据列表")
+    grouped: dict[str, dict[str, float]] = {key: {} for key in MACRO_TREASURY_COLUMNS}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        date = _macro_date(row.get("SOLAR_DATE"))
+        if not date:
+            continue
+        for key, column in MACRO_TREASURY_COLUMNS.items():
+            value = _macro_number(row.get(column))
+            if value is not None:
+                grouped[key][date] = value
+    parsed: dict[str, dict[str, Any]] = {}
+    for key, points in grouped.items():
+        ordered = sorted(points.items())
+        if not ordered:
+            continue
+        latest_date, latest_value = ordered[-1]
+        previous_value = ordered[-2][1] if len(ordered) > 1 else None
+        parsed[key] = {
+            "value": latest_value,
+            "change": round(latest_value - previous_value, 6) if previous_value is not None else None,
+            "as_of": latest_date,
+            "provider": "eastmoney",
+        }
+    return parsed
+
+
+def fetch_eastmoney_treasury_yield() -> dict[str, dict[str, Any]]:
+    query = urlencode({
+        "reportName": "RPTA_WEB_TREASURYYIELD",
+        "columns": "ALL",
+        "pageNumber": "1",
+        "pageSize": "20",
+        "sortColumns": "SOLAR_DATE",
+        "sortTypes": "-1",
+        "source": "WEB",
+        "client": "WEB",
+    })
+    request = Request(
+        f"https://datacenter-web.eastmoney.com/api/data/v1/get?{query}",
+        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    return parse_eastmoney_treasury_yield(payload)
+
+
+def macro_headline(indicators: dict[str, Any]) -> dict[str, str]:
+    def value(key: str) -> float | None:
+        item = indicators.get(key) if isinstance(indicators, dict) else None
+        if not isinstance(item, dict) or item.get("status") == "missing":
+            return None
+        return _macro_number(item.get("value"))
+
+    us10y = value("us10y")
+    rate = "利率数据不足" if us10y is None else "利率偏紧" if us10y >= 4.5 else "利率偏松" if us10y <= 3.5 else "利率中性"
+    dxy_item = indicators.get("dxy") if isinstance(indicators, dict) else None
+    dxy_change = _macro_number(dxy_item.get("change_pct")) if isinstance(dxy_item, dict) and dxy_item.get("status") != "missing" else None
+    dollar = "美元数据不足" if dxy_change is None else "美元走强" if dxy_change >= 0.3 else "美元走弱" if dxy_change <= -0.3 else "美元震荡"
+    vix = value("vix")
+    risk = "风险数据不足" if vix is None else "风险偏好承压" if vix >= 25 else "风险偏好谨慎" if vix >= 18 else "风险偏好平稳"
+    return {"rate": rate, "dollar": dollar, "risk": risk, "text": f"{rate} · {dollar} · {risk}"}
+
+
+def _macro_snapshot_status(indicators: dict[str, dict[str, Any]]) -> str:
+    statuses = [item.get("status") for item in indicators.values()]
+    if statuses and all(status == "valid" for status in statuses):
+        return "valid"
+    if any(item.get("value") is not None for item in indicators.values()):
+        return "stale"
+    return "missing"
+
+
+def merge_macro_context(previous: dict[str, Any] | None, updates: dict[str, Any], refreshed_at: str | None = None) -> dict[str, Any]:
+    previous_indicators = previous.get("indicators", {}) if isinstance(previous, dict) else {}
+    indicators: dict[str, dict[str, Any]] = {}
+    for key in MACRO_INDICATOR_KEYS:
+        old = previous_indicators.get(key) if isinstance(previous_indicators, dict) else None
+        update = updates.get(key) if isinstance(updates, dict) else None
+        if isinstance(update, dict) and update.get("status") == "valid" and _macro_number(update.get("value")) is not None:
+            indicators[key] = {**_macro_indicator_update(key), **copy.deepcopy(update), "status": "valid"}
+            continue
+        if isinstance(old, dict) and _macro_number(old.get("value")) is not None:
+            indicators[key] = {
+                **_macro_indicator_update(key),
+                **copy.deepcopy(old),
+                "status": "stale",
+                "error": (update or {}).get("error") or old.get("error"),
+                "fallback_reason": (update or {}).get("fallback_reason") or old.get("fallback_reason"),
+            }
+            continue
+        indicators[key] = {
+            **_macro_indicator_update(key),
+            **(copy.deepcopy(update) if isinstance(update, dict) else {}),
+            "value": None,
+            "status": "missing",
+        }
+    stamp = refreshed_at or now()
+    return {
+        "schema": MACRO_CONTEXT_SCHEMA,
+        "refreshed_at": stamp,
+        "status": _macro_snapshot_status(indicators),
+        "headline": macro_headline(indicators),
+        "indicators": indicators,
+    }
+
+
+def fetch_macro_indicators(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
+    updates: dict[str, dict[str, Any]] = {}
+    try:
+        treasury = fetch_eastmoney_treasury_yield()
+        treasury_error = ""
+    except Exception as exc:  # noqa: BLE001
+        treasury = {}
+        treasury_error = f"东方财富利率请求失败：{exc}"
+    for key, source_key in (("us10y", "us10y"), ("cn10y", "cn10y")):
+        item = treasury.get(source_key)
+        updates[key] = _macro_indicator_update(key, **item) if item else _macro_indicator_update(key, status="missing", error=treasury_error or "未找到有效利率数据")
+    us2y = treasury.get("us2y")
+    us10y = treasury.get("us10y")
+    if us2y and us10y:
+        updates["us10y2y"] = _macro_indicator_update(
+            "us10y2y",
+            us10y["value"] - us2y["value"],
+            change=(us10y.get("change") or 0) - (us2y.get("change") or 0),
+            as_of=us10y.get("as_of"),
+            provider="eastmoney",
+        )
+    else:
+        updates["us10y2y"] = _macro_indicator_update("us10y2y", status="missing", error=treasury_error or "缺少美国2年期或10年期利率")
+    for key, spec in MACRO_MARKET_QUOTE_SPECS.items():
+        try:
+            quote = preferred_us_quote(paths, spec["endpoint"], spec["symbol"])
+            close = _macro_number(quote.get("close"))
+            previous_close = _macro_number(quote.get("previous_close"))
+            if close is None or previous_close in (None, 0):
+                raise ValueError("缺少相邻有效收盘值")
+            updates[key] = _macro_indicator_update(
+                key,
+                close,
+                change=close - previous_close,
+                change_pct=quote.get("change_pct"),
+                as_of=quote.get("as_of"),
+                provider=quote.get("provider", ""),
+                fallback_reason=quote.get("fallback_reason"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            updates[key] = _macro_indicator_update(key, status="missing", error=str(exc))
+    return updates
+
+
+def _macro_archive_parts(refreshed_at: str | None) -> tuple[str, str]:
+    text = str(refreshed_at or "")
+    match = re.search(r"(\d{4}-\d{2}-\d{2}).*?(\d{2}):(\d{2}):(\d{2})", text)
+    if match:
+        return match.group(1), "".join(match.groups()[1:])
+    moment = datetime.now().astimezone()
+    return moment.strftime("%Y-%m-%d"), moment.strftime("%H%M%S")
+
+
+def refresh_macro_context(paths: dict[str, Path], refreshed_at: str | None = None) -> dict[str, Any]:
+    stamp = refreshed_at or now()
+    previous = read_macro_context(paths)
+    snapshot = merge_macro_context(previous, fetch_macro_indicators(paths), stamp)
+    date_part, time_part = _macro_archive_parts(stamp)
+    archive_dir = paths["market_data"] / "macro" / date_part
+    archive_path = archive_dir / f"macro-{time_part}.json"
+    suffix = 1
+    with WRITE_LOCK:
+        while archive_path.exists():
+            archive_path = archive_dir / f"macro-{time_part}-{suffix}.json"
+            suffix += 1
+        write_json(macro_context_path(paths), snapshot)
+        write_json(archive_path, snapshot)
+    return copy.deepcopy(snapshot)
 
 
 def create_http_server(workspace: Path, host: str, port: int) -> ThreadingHTTPServer:
@@ -746,6 +1019,16 @@ def target_symbol(market: str, target: str) -> str:
     return canonical_symbol(market, match.group(0)) if match else ""
 
 
+def has_valid_instrument_key(record: dict[str, Any], market: str) -> bool:
+    declared_key = str(record.get("instrument_key") or "").strip()
+    declared_market, separator, declared_symbol = declared_key.partition(":")
+    return bool(separator and declared_market == market and canonical_symbol(market, declared_symbol))
+
+
+def is_instrument_scoped_analysis(record: dict[str, Any], market: str) -> bool:
+    return has_valid_instrument_key(record, market) or bool(target_symbol(market, str(record.get("target", ""))))
+
+
 ANALYSIS_ASSOCIATIONS = {
     "target": {"label": "目标研究", "priority": 4},
     "insight": {"label": "结构化提及", "priority": 3},
@@ -771,9 +1054,12 @@ def analysis_association(paths: dict[str, Path], record: dict[str, Any], market:
     if not run_dir:
         return ""
     insights = read_json(run_dir / "insights.json", {})
-    insight_keys = insights.get("instrument_keys") if isinstance(insights, dict) else None
-    if isinstance(insight_keys, list) and key in insight_keys:
-        return "insight"
+    if isinstance(insights, dict) and insights.get("parse_status") == "valid":
+        insight_keys = insights.get("instrument_keys")
+        if isinstance(insight_keys, list) and key in insight_keys:
+            return "insight"
+    if is_instrument_scoped_analysis(record, market):
+        return ""
     context = read_json(run_dir / "context.json", {})
     market_data = context.get("market_data") if isinstance(context, dict) else {}
     if not isinstance(market_data, dict):
@@ -2176,6 +2462,57 @@ def refresh_a_share_quotes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict
     return snapshot, portfolio
 
 
+def _normalize_market_date(value: Any, *, timezone_name: str | None = None, gmtoffset: Any = None) -> str | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            if timezone_name:
+                target_zone = ZoneInfo(timezone_name)
+            else:
+                offset = int(gmtoffset) if gmtoffset is not None else 0
+                target_zone = timezone(timedelta(seconds=offset))
+            return datetime.fromtimestamp(float(value), timezone.utc).astimezone(target_zone).strftime("%Y-%m-%d")
+        except (OverflowError, TypeError, ValueError):
+            return None
+    text = str(value).strip()
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})(?:[T ].*)?$", text)
+    if not match:
+        return None
+    date_text = match.group(1)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            datetime.strptime(date_text, "%Y-%m-%d")
+        except ValueError:
+            return None
+        return date_text
+    if parsed.tzinfo is not None and (timezone_name or gmtoffset is not None):
+        try:
+            target_zone = ZoneInfo(timezone_name) if timezone_name else timezone(timedelta(seconds=int(gmtoffset)))
+            return parsed.astimezone(target_zone).strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            pass
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _yahoo_daily_close_points(result: dict[str, Any]) -> list[tuple[float, Any]]:
+    indicators = result.get("indicators") or {}
+    quote_sets = indicators.get("quote") or []
+    series = quote_sets[0].get("close") if quote_sets and isinstance(quote_sets[0], dict) else []
+    timestamps = result.get("timestamp") or []
+    points: list[tuple[float, Any]] = []
+    for index, raw in enumerate(series or []):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            points.append((value, timestamps[index] if index < len(timestamps) else None))
+    return points
+
+
 def yahoo_daily_close_pair(result: dict[str, Any]) -> tuple[float, float] | None:
     """Return the last two valid daily closes from a Yahoo chart response.
 
@@ -2184,24 +2521,20 @@ def yahoo_daily_close_pair(result: dict[str, Any]) -> tuple[float, float] | None
     day-change must use two adjacent daily bars instead of mixing those meta
     fields.
     """
-    indicators = result.get("indicators") or {}
-    quote_sets = indicators.get("quote") or []
-    series = quote_sets[0].get("close") if quote_sets and isinstance(quote_sets[0], dict) else []
-    closes: list[float] = []
-    for raw in series or []:
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            closes.append(value)
-    return (closes[-1], closes[-2]) if len(closes) >= 2 else None
+    points = _yahoo_daily_close_points(result)
+    return (points[-1][0], points[-2][0]) if len(points) >= 2 else None
 
 
 def yahoo_chart_quote(result: dict[str, Any]) -> dict[str, Any]:
     """Normalize a Yahoo chart response without mixing price-session bases."""
     meta = result.get("meta") or {}
-    pair = yahoo_daily_close_pair(result)
+    points = _yahoo_daily_close_points(result)
+    pair = (points[-1][0], points[-2][0]) if len(points) >= 2 else None
+    latest_as_of = _normalize_market_date(
+        points[-1][1],
+        timezone_name=meta.get("exchangeTimezoneName"),
+        gmtoffset=meta.get("gmtoffset"),
+    ) if points else None
     if pair:
         latest_daily, previous_daily = pair
         # Preserve a same-session regular price when it agrees with the last
@@ -2227,6 +2560,7 @@ def yahoo_chart_quote(result: dict[str, Any]) -> dict[str, Any]:
             "previous_close": previous_close,
             "change_pct": round((close / previous_close - 1) * 100, 2),
             "change_basis": basis,
+            "as_of": latest_as_of,
         }
     close = meta.get("regularMarketPrice") or meta.get("previousClose")
     previous_close = meta.get("chartPreviousClose") or meta.get("previousClose")
@@ -2239,6 +2573,7 @@ def yahoo_chart_quote(result: dict[str, Any]) -> dict[str, Any]:
         "previous_close": previous_value,
         "change_pct": round((close_value / previous_value - 1) * 100, 2),
         "change_basis": "yahoo-meta-fallback",
+        "as_of": latest_as_of,
     }
 
 
@@ -2268,7 +2603,7 @@ def openbb_us_historical_quote(paths: dict[str, Path], endpoint: str, symbol: st
     rows = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise ValueError("OpenBB 未返回日线结果")
-    closes: list[float] = []
+    points: list[tuple[float, str | None]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -2277,10 +2612,12 @@ def openbb_us_historical_quote(paths: dict[str, Path], endpoint: str, symbol: st
         except (TypeError, ValueError):
             continue
         if close > 0:
-            closes.append(close)
-    if len(closes) < 2:
+            row_date = row.get("date") or row.get("datetime") or row.get("time") or row.get("timestamp")
+            points.append((close, _normalize_market_date(row_date)))
+    if len(points) < 2:
         raise ValueError("OpenBB 日线不足两根，无法核验涨跌幅")
-    close, previous_close = closes[-1], closes[-2]
+    close, close_as_of = points[-1]
+    previous_close = points[-2][0]
     downstream = str(payload.get("provider") or "yfinance")
     return {
         "close": close,
@@ -2288,6 +2625,7 @@ def openbb_us_historical_quote(paths: dict[str, Path], endpoint: str, symbol: st
         "change_pct": round((close / previous_close - 1) * 100, 2),
         "change_basis": "openbb-adjacent-daily-bars",
         "provider": f"openbb/{downstream}",
+        "as_of": close_as_of,
     }
 
 
@@ -2483,6 +2821,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
         return f"""这是一次网页工作台的“交易纪律生成器”任务，不是完整公司研究、交易指令，也不是对现有纪律的自动修改。
 
 本次冻结输入快照：{context_file}
+先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；它是创建任务时冻结的宏观缓存，不得用当前联网数据静默覆盖。若为 null，说明宏观缓存不可用，但继续完成任务。
 目标真实持仓：{target}
 用户已确认的生成偏好（不可自行改写）：{json.dumps(preferences, ensure_ascii=False)}
 额外关注：{extra}
@@ -2531,6 +2870,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 必须先读取并严格遵循 `$investment-os-morning-brief`；它定义了网页晨报的行动型正文契约、联网核验与来源留痕规则。可参考 `$portfolio-intelligence-hub` 协调其他投研框架，但不得以泛化新闻摘要、价格复述或“数据不足”替代本晨报 Skill。对明显异动的标的，必须按 `$news-pulse` 的事件归因方法补充时间线。
 
 本次冻结输入快照：{context_file}
+先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；只有宏观环境改变当天动作时才在正文引用，否则留在数据提示或省略。
 额外关注：{extra}
 
 网页模式硬性数据边界：
@@ -2569,6 +2909,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 必须先读取并严格遵循 `$investment-os-intraday-analysis`；它定义了盘中组合扫描、联网核验、来源留痕和行动型正文契约。可按需要使用 `$news-pulse` 的事件归因方法与 `$portfolio-review` 的组合暴露视角，但不得把泛化市场评论当作盘中结论。
 
 本次冻结输入快照：{context_file}
+先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；它是本次冻结背景，stale/missing 必须如实说明，联网补充不得覆盖。
 额外关注：{extra}
 
 网页模式硬性数据边界：
@@ -2598,6 +2939,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 必须先读取并严格遵循 `$a-share-portfolio-close-review`。不得以泛化复盘模板替代它。
 
 本次冻结输入快照：{context_file}
+先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；宏观背景只有改变持仓或观察池动作时才进入正文。
 额外关注：{extra}
 
 网页模式硬性规则：
@@ -2628,6 +2970,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 必须先读取并严格遵循 `$us-portfolio-close-review`。不得以泛化复盘模板替代它。
 
 本次冻结输入快照：{context_file}
+先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；宏观快照只作为冻结背景，不能被联网资料静默替换。
 额外关注：{extra}
 
 网页模式硬性规则：
@@ -2668,10 +3011,11 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 目标：{target}
 额外关注：{extra}
 数据快照文件：{context_file}
+先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；若不可用，明确数据缺口，不阻止研究。
 {research_instruction}
 
 要求：
-1. 只把快照中的持仓、观察池及 `market_data.last_quote_refresh` 当作事实；后者包含已记录来源和时间的个股与指数行情。行情、新闻、公告请注明来源与时间，无法核实时明确缺口。
+1. 只把快照中的持仓、观察池、`market_data.last_quote_refresh` 和顶层 `macro_context` 当作冻结事实；宏观快照的 stale/missing 状态必须保留，外部联网资料不能静默覆盖。行情、新闻、公告请注明来源与时间，无法核实时明确缺口。
 2. 严格区分“事实 / 判断 / 待验证条件”，不编造价格、公告、仓位或收益。
 3. 输出适合保存到分析档案的 Markdown：执行摘要、逐标的要点、风险、下一步条件化纪律、数据局限。
 4. 不执行交易，不修改持仓或观察池文件；如建议动作，只表达为条件化研究结论。
@@ -2682,7 +3026,7 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 
 def classify_execution_error(message: str, execution_status: str = "") -> dict[str, str]:
     text = (message or "").lower()
-    if execution_status == "timed_out" or "15 分钟" in message:
+    if execution_status == "timed_out" or "分钟内未完成" in message:
         return {"code": "timeout", "label": "执行超时", "next_step": "检查事件流后，可从同一冻结输入安全重试。"}
     if "未找到 codex" in message or "codex command" in text:
         return {"code": "codex-unavailable", "label": "Codex CLI 不可用", "next_step": "确认 Codex CLI 已安装、已登录，并重启本机服务。"}
@@ -2816,6 +3160,8 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     research_sources_path = run_dir / "research-sources.md"
     profile_path = run_dir / "stock-profile.json"
     report_normalization = {"applied": False, "original_file": None}
+    timeout_seconds = analysis_timeout_seconds(record)
+    timeout_minutes = max(1, (timeout_seconds + 59) // 60)
     record["status"] = "running"
     record["started_at"] = now()
     record["status_detail"] = "正在联网核验隔夜市场、持仓新闻、公告与财报日历，并按晨报 Skill 生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在基于冻结盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据冻结持仓、生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else f"正在执行本机{'联网补充的' if record.get('network_supplement') else ''}{'A 股' if record['market'] == 'a-share' else '美股'}持仓收盘复盘 Skill。" if record["analysis_type"] == "close-review" else "正在由本机 Codex 调用已安装的 Skills。"
@@ -2836,6 +3182,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         "stdout_file": stdout_path.name,
         "stderr_file": stderr_path.name,
         "summary_file": summary_path.name,
+        "timeout_seconds": timeout_seconds,
     }
     started = time.monotonic()
     with WRITE_LOCK:
@@ -2849,7 +3196,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         # can wait forever after the main CLI process has already completed.
         with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open("w", encoding="utf-8") as stderr_file:
             process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file, text=True, start_new_session=True)
-            deadline = time.monotonic() + 900
+            deadline = time.monotonic() + timeout_seconds
             while process.poll() is None:
                 if time.monotonic() >= deadline:
                     try:
@@ -2860,7 +3207,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
                             os.killpg(process.pid, signal.SIGKILL)
                         except OSError:
                             pass
-                    raise subprocess.TimeoutExpired(command, 900)
+                    raise subprocess.TimeoutExpired(command, timeout_seconds)
                 time.sleep(0.25)
         stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
@@ -2893,11 +3240,20 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     except subprocess.TimeoutExpired as exc:
         timeout_stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
         timeout_stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
-        events_path.write_text(timeout_stdout, encoding="utf-8")
-        stdout_path.write_text(timeout_stdout, encoding="utf-8")
-        stderr_path.write_text(timeout_stderr, encoding="utf-8")
+        if timeout_stdout:
+            with stdout_path.open("a", encoding="utf-8") as stdout_file:
+                stdout_file.write(timeout_stdout)
+            with events_path.open("a", encoding="utf-8") as events_file:
+                events_file.write(timeout_stdout)
+        if timeout_stderr:
+            with stderr_path.open("a", encoding="utf-8") as stderr_file:
+                stderr_file.write(timeout_stderr)
+        if not events_path.exists() or events_path.stat().st_size == 0:
+            written_stdout = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
+            if written_stdout:
+                events_path.write_text(written_stdout, encoding="utf-8")
         execution.update({"status": "timed_out", "exit_code": None})
-        record.update({"status": "failed", "completed_at": now(), "status_detail": "Codex 分析在 15 分钟内未完成，可从记录详情重试。"})
+        record.update({"status": "failed", "completed_at": now(), "status_detail": f"Codex 分析在 {timeout_minutes} 分钟内未完成，可从记录详情重试。"})
     except FileNotFoundError as exc:
         stderr_path.write_text(str(exc), encoding="utf-8")
         execution.update({"status": "blocked", "error": str(exc)})
@@ -3090,6 +3446,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 self.send_json(
                     {
                         "workspace": str(self.paths["root"]),
+                        "macro_context": read_macro_context(self.paths),
                         "markets": {
                             market: {
                                 **portfolio_summary(data["positions"]),
@@ -3252,6 +3609,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError("不支持的市场")
                 self.send_json({"ok": True, "snapshot": snapshot, "updated_positions": len(portfolio.get("positions", [])), "quoted_instruments": len(snapshot.get("quotes", {}))})
                 return
+            if self.path == "/api/macro/refresh":
+                self.send_json({"ok": True, "macro_context": refresh_macro_context(self.paths)})
+                return
             if re.fullmatch(r"/api/instruments/(?:a-share|us)/[^/]+/discipline-drafts/[a-z0-9-]+/apply", self.path):
                 parts = self.path.split("/")
                 if len(parts) != 8:
@@ -3317,6 +3677,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 context = {
                     "schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record,
                     "market_data": get_market_data(self.paths, market), "research_data": discipline_data,
+                    "macro_context": read_macro_context(self.paths),
                     "discipline_generator": {
                         "preferences": preferences,
                         "current_plan": detail.get("discipline", {}).get("active_plan", ""),
@@ -3362,6 +3723,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 context = {
                     "schema": "investment-os/analysis-context-v1", "frozen_at": now(), "request": record,
                     "market_data": get_market_data(self.paths, market), "research_data": None,
+                    "macro_context": read_macro_context(self.paths),
                     "context_manifest": [{"id": instrument["key"], "kind": "instrument", "required": True, "selected_by": "instrument-profile"}],
                 }
                 with WRITE_LOCK:
@@ -3641,6 +4003,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     "request": record,
                     "market_data": frozen_market_data,
                     "research_data": preflight["research_data"],
+                    "macro_context": read_macro_context(self.paths),
                 }
                 with WRITE_LOCK:
                     write_json(run_dir / "record.json", record)

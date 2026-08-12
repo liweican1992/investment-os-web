@@ -18,6 +18,7 @@
   "skills": [
     {"name": "investment-os-morning-brief", "role": "web-morning", "required_by": ["morning"]},
     {"name": "investment-os-intraday-analysis", "role": "web-intraday", "required_by": ["intraday"]},
+    {"name": "investment-os-macro-context", "role": "web-macro-context", "required_by": ["morning", "intraday", "close-review", "research", "discipline-draft"]},
     {"name": "portfolio-intelligence-hub", "role": "workflow-router", "required_by": ["morning", "research"]},
     {"name": "a-share-portfolio-close-review", "role": "web-close-review", "required_by": ["close-review"]},
     {"name": "us-portfolio-close-review", "role": "web-close-review", "required_by": ["close-review"]},

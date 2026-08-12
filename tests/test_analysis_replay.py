@@ -145,7 +145,7 @@ class AnalysisReplayTests(unittest.TestCase):
         source = self.source_fixture()
         source["id"] = "failed-source"
         source["retry_count"] = 0
-        frozen = {"market_data": {"frozen": True}, "audit_marker": "retain"}
+        frozen = {"market_data": {"frozen": True}, "macro_context": {"schema": "investment-os/macro-context-v1", "marker": "source"}, "audit_marker": "retain"}
         self.create_archive(source, {"schema": "investment-os/analysis-context-v1", "request": source, **frozen})
         base_url = self.start_server()
 
@@ -165,6 +165,7 @@ class AnalysisReplayTests(unittest.TestCase):
         self.assertEqual(new_record["retry_count"], 1)
         self.assertEqual(new_record["status"], "queued")
         self.assertEqual(new_context["audit_marker"], "retain")
+        self.assertEqual(new_context["macro_context"], frozen["macro_context"])
         self.assertNotEqual(new_record["id"], source["id"])
 
     def test_retry_endpoint_reserves_source_once_under_concurrency(self):
@@ -188,7 +189,7 @@ class AnalysisReplayTests(unittest.TestCase):
     def test_regenerate_endpoint_preserves_execution_intent_and_frozen_context(self):
         source = self.source_fixture()
         source.update({"id": "legacy-research", "analysis_type": "research", "status": "completed"})
-        frozen = {"market_data": {"frozen": True}, "audit_marker": "retain"}
+        frozen = {"market_data": {"frozen": True}, "macro_context": {"schema": "investment-os/macro-context-v1", "marker": "source"}, "audit_marker": "retain"}
         self.create_archive(
             source,
             {"schema": "investment-os/analysis-context-v1", "request": source, **frozen},
@@ -211,6 +212,7 @@ class AnalysisReplayTests(unittest.TestCase):
         self.assertEqual(new_record["regenerated_from"], "legacy-research")
         self.assertEqual(new_record["status"], "queued")
         self.assertEqual(new_context["audit_marker"], "retain")
+        self.assertEqual(new_context["macro_context"], frozen["macro_context"])
         self.assertNotEqual(new_record["id"], source["id"])
 
     def test_regenerate_endpoint_reserves_source_once_under_concurrency(self):

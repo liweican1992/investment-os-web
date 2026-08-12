@@ -77,6 +77,12 @@ SEC-01 只加固本地产品边界，不增加认证或云端能力声明。公�
 | Market cache | `market-data/` | 可刷新 | 网页展示/复盘冻结的候选行情，不是晨报事实 |
 | Research memory（计划） | `research-memory/` | 追加、版本化 | 标的索引、洞见、决策卡、上下文清单 |
 
+### 宏观上下文适配器（MC-01）
+
+宏观行情不写入任一市场的 Portfolio。`MacroContextAdapter` 将中美国债收益率与跨市场行情适配为 `investment-os/macro-context-v1`，写入 `market-data/macro/latest.json`，并在每次显式刷新时额外保存按日期和时间命名的不可覆盖快照。单项指标包含稳定 key、分组、值、单位、当日/相邻数据变化、数据日期、provider、status 与可选 fallback/error；聚合状态由指标状态计算，规则化 headline 只依赖当前结构化值。
+
+首页 `GET /api/dashboard` 只返回已缓存快照，`POST /api/macro/refresh` 才可联网刷新。刷新采用按指标合并语义：本次成功值覆盖旧值；本次失败且存在旧值时复制旧值并标记 stale，同时记录本次错误；两者都不存在时记录 missing。分析任务创建路径只读取 `latest.json` 并深拷贝到顶层 `macro_context`，不因创建任务隐式联网。重试与重生成保留源 `context.json`，因此宏观事实与其他冻结输入具有相同审计语义。
+
 ## 4. 研究记忆中枢的数据模型
 
 所有对象以稳定 ID 关联，不依赖展示名称。

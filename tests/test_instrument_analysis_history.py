@@ -71,6 +71,63 @@ class InstrumentAnalysisHistoryTests(unittest.TestCase):
 
         self.assertEqual(server.instrument_analysis_history(self.paths, "a-share", "600350"), [])
 
+    def test_target_scoped_tasks_do_not_fall_back_to_full_portfolio(self):
+        self.add_analysis("foreign-discipline", {
+            "id": "foreign-discipline", "market": "a-share", "target": "",
+            "instrument_key": "a-share:601939", "analysis_type": "discipline-draft",
+            "status": "completed", "created_at": "2026-08-10 12:00:00 CST",
+        }, {"market_data": {"positions": [{"symbol": "600690", "name": "海尔智家"}], "watchlist": []}})
+        self.add_analysis("foreign-research", {
+            "id": "foreign-research", "market": "a-share", "target": "600350 / 山东高速",
+            "analysis_type": "research", "status": "completed", "created_at": "2026-08-10 11:00:00 CST",
+        }, {"market_data": {"positions": [{"symbol": "600690", "name": "海尔智家"}], "watchlist": []}})
+        self.add_analysis("own-discipline", {
+            "id": "own-discipline", "market": "a-share", "target": "",
+            "instrument_key": "a-share:600690", "analysis_type": "discipline-draft",
+            "status": "completed", "created_at": "2026-08-10 10:00:00 CST",
+        }, {"market_data": {"positions": [{"symbol": "600690", "name": "海尔智家"}], "watchlist": []}})
+        self.add_analysis("portfolio-review", {
+            "id": "portfolio-review", "market": "a-share", "target": "", "analysis_type": "close-review",
+            "status": "completed", "created_at": "2026-08-10 09:00:00 CST",
+        }, {"market_data": {"positions": [{"symbol": "600690", "name": "海尔智家"}], "watchlist": []}})
+
+        history = server.instrument_analysis_history(self.paths, "a-share", "600690")
+
+        self.assertEqual([item["id"] for item in history], ["own-discipline", "portfolio-review"])
+        self.assertEqual([item["association"] for item in history], ["target", "position"])
+
+    def test_valid_insight_keeps_association_for_target_scoped_task(self):
+        self.add_analysis("target-with-insight", {
+            "id": "target-with-insight", "market": "a-share", "target": "601939 / 建设银行",
+            "analysis_type": "research", "status": "completed", "created_at": "2026-08-10 13:00:00 CST",
+        }, {"market_data": {"positions": [{"symbol": "600690", "name": "海尔智家"}], "watchlist": []}}, {
+            "instrument_keys": ["a-share:600690"], "parse_status": "valid",
+        })
+
+        history = server.instrument_analysis_history(self.paths, "a-share", "600690")
+
+        self.assertEqual([item["id"] for item in history], ["target-with-insight"])
+        self.assertEqual(history[0]["association"], "insight")
+
+    def test_invalid_insight_does_not_create_target_scoped_association(self):
+        self.add_analysis("invalid-insight", {
+            "id": "invalid-insight", "market": "a-share", "target": "601939 / 建设银行",
+            "analysis_type": "research", "status": "completed", "created_at": "2026-08-10 13:30:00 CST",
+        }, {"market_data": {"positions": [{"symbol": "600690", "name": "海尔智家"}], "watchlist": []}}, {
+            "instrument_keys": ["a-share:600690"], "parse_status": "invalid",
+        })
+
+        self.assertEqual(server.instrument_analysis_history(self.paths, "a-share", "600690"), [])
+
+    def test_corrupt_context_does_not_create_target_scoped_association(self):
+        run_dir = self.add_analysis("corrupt-target-context", {
+            "id": "corrupt-target-context", "market": "a-share", "target": "601939 / 建设银行",
+            "analysis_type": "research", "status": "completed", "created_at": "2026-08-10 14:00:00 CST",
+        })
+        (run_dir / "context.json").write_text("{not-json", encoding="utf-8")
+
+        self.assertEqual(server.instrument_analysis_history(self.paths, "a-share", "600690"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,11 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
+const styles = fs.readFileSync(path.join(__dirname, "..", "styles.css"), "utf8");
+
+assert.match(styles, /\.analysis-form \.primary-button\.large\{/, "分析页主提交按钮必须使用限定选择器");
+assert.match(styles, /\.analysis-form \.primary-button\.large\{[^}]*align-items:center[^}]*\}/, "分析页主提交按钮内容必须垂直居中");
+assert.match(styles, /\.analysis-form \.primary-button\.large\{[^}]*align-self:start[^}]*\}/, "分析页主提交按钮不能被表单 grid 拉伸");
 
 function extractFunction(pattern, description) {
   const match = source.match(pattern);

@@ -137,8 +137,49 @@ function renderOverview() {
   }).join("");
   renderMarketSnapshot("#index-strip", "a-share", markets["a-share"]?.last_quote_refresh);
   renderMarketSnapshot("#us-index-strip", "us", markets.us?.last_quote_refresh);
+  renderMacroBoard(state.dashboard?.macro_context);
   document.querySelectorAll("[data-refresh-market]").forEach((button) => button.addEventListener("click", () => refreshMarketQuotes(button.dataset.refreshMarket)));
   renderAnalysisRows($("#overview-analyses"), state.analyses.filter((record) => record.status === "completed").slice(0, 5), false);
+}
+
+const macroGroupLabels = { liquidity: "流动性", risk: "风险偏好", "cross-market": "跨市场" };
+const macroStatusLabels = { valid: "当前", stale: "旧缓存 / 过期", missing: "数据缺失" };
+
+function renderMacroBoard(snapshot) {
+  const root = $("#macro-board");
+  if (!root) return;
+  const indicators = snapshot?.indicators || {};
+  const groups = ["liquidity", "risk", "cross-market"];
+  const cards = groups.map((group) => {
+    const items = Object.values(indicators).filter((item) => item.group === group);
+    return `<section class="macro-group"><div class="macro-group-head"><p class="kicker">${macroGroupLabels[group].toUpperCase()}</p><h3>${macroGroupLabels[group]}</h3></div><div class="macro-card-grid">${items.map((item) => {
+      const change = item.change_pct === null || item.change_pct === undefined ? item.change : item.change_pct;
+      const isSpread = item.key === "us10y2y";
+      const status = item.status || "missing";
+      const direction = Number(change) > 0 ? "up" : Number(change) < 0 ? "down" : "flat";
+      const staleNote = status === "stale" ? "；本次刷新失败，沿用上一份有效值" : status === "missing" ? "；暂无可用数据" : "";
+      return `<article class="macro-card ${status}"><div class="macro-card-top"><span>${escapeHtml(item.label || item.key)}</span><em class="macro-status ${status}">${macroStatusLabels[status] || status}</em></div><div class="macro-value-row"><b>${item.value === null || item.value === undefined ? "—" : number(item.value)}</b><small>${escapeHtml(item.unit || "")}</small>${item.value !== null && Number.isFinite(Number(change)) ? `<em class="${direction}">${isSpread ? `${Number(change) >= 0 ? "+" : ""}${number(change)}` : signedPercent(change)}</em>` : ""}</div>${isSpread && Number(item.value) < 0 ? `<span class="macro-inverted">倒挂</span>` : ""}<small class="macro-meta">${escapeHtml(item.as_of || "日期未记录")} · ${escapeHtml(item.provider || "来源未记录")}${staleNote}</small></article>`;
+    }).join("")}</div></section>`;
+  }).join("");
+  const headline = snapshot?.headline?.text || "宏观数据尚未刷新";
+  const refreshed = snapshot?.refreshed_at || "尚未刷新";
+  root.innerHTML = `<div class="macro-board-head"><div><p class="kicker">MACRO TEMPERATURE</p><h2>宏观温度板</h2><p class="macro-headline">${escapeHtml(headline)}</p><small>缓存时间：${escapeHtml(refreshed)} · 页面加载不会自动联网</small></div><button id="refresh-macro" class="outline-button" data-refresh-macro>刷新宏观数据 ↻</button></div>${cards || `<p class="macro-empty">暂无宏观缓存；点击刷新按钮获取八项指标。</p>`}`;
+  $("#refresh-macro")?.addEventListener("click", refreshMacroContext);
+}
+
+async function refreshMacroContext() {
+  const button = $("#refresh-macro");
+  if (button) { button.disabled = true; button.textContent = "正在刷新…"; }
+  try {
+    const result = await api("/api/macro/refresh", { method: "POST", body: "{}" });
+    state.dashboard = { ...(state.dashboard || {}), macro_context: result.macro_context };
+    renderMacroBoard(result.macro_context);
+    toast("宏观温度板已刷新并保存本机快照");
+  } catch (error) {
+    toast(`宏观数据刷新失败：${error.message}`);
+  } finally {
+    if (button) button.disabled = false;
+  }
 }
 
 function renderMarketSnapshot(root, market, refresh) {
