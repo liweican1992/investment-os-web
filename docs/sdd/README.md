@@ -43,3 +43,4 @@
 - 下一产品主题：研究记忆中枢（`RM-01` 至 `RM-06`）
 - 实施计划：[2026-07-30-research-memory-hub.md](../plans/2026-07-30-research-memory-hub.md)
 - 云端前置决策：[ADR-0001](decisions/ADR-0001-portable-core-and-isolated-execution.md)
+- 同事云端部署草案：[ADR-0002](decisions/ADR-0002-colleague-cloud-hosting.md)

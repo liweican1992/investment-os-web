@@ -59,9 +59,9 @@ class InstrumentAnalysisHistoryTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in history], ["direct", "position", "watch", "insight"])
         self.assertEqual([item["association"] for item in history], ["target", "position", "watchlist", "insight"])
         self.assertTrue(history[0]["direct_target"])
-        self.assertEqual(history[1]["association_label"], "冻结持仓")
-        self.assertEqual(history[2]["association_label"], "冻结观察池")
-        self.assertEqual(history[3]["association_label"], "结构化提及")
+        self.assertEqual(history[1]["association_label"], "当时的持仓")
+        self.assertEqual(history[2]["association_label"], "当时的观察池")
+        self.assertEqual(history[3]["association_label"], "报告中提到")
 
     def test_does_not_guess_association_when_context_is_missing(self):
         self.add_analysis("missing-context", {

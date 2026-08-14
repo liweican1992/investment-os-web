@@ -7,8 +7,8 @@ if (window.location.protocol === "file:") {
 const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "交易纪律" };
-const statusLabel = { queued: "排队中", running: "执行中", completed: "已归档", failed: "失败", blocked: "待处理", cancelled: "已取消" };
-const executionStatusLabel = { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", timed_out: "已超时", blocked: "待处理", cancelled: "已取消" };
+const statusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", blocked: "需要处理", cancelled: "已取消" };
+const executionStatusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", timed_out: "已超时", blocked: "需要处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
 const researchModes = {
   deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: { "a-share": "例如：600350 / 山东高速", us: "例如：NVDA / 英伟达" }, searchable: true },
@@ -18,7 +18,7 @@ const researchModes = {
   news: { label: "异动与新闻归因", skill: "$news-pulse", summary: "梳理事件时间线，判断股价异动是否触发论文重审。", targetLabel: "异动标的", targetPlaceholder: { "a-share": "例如：600519 / 贵州茅台", us: "例如：AAPL / Apple" }, searchable: true },
   management: { label: "管理层研究", skill: "$management-deep-dive", summary: "研究管理层能力、激励、治理与资本配置记录。", targetLabel: "目标公司", targetPlaceholder: { "a-share": "例如：600036 / 招商银行", us: "例如：MSFT / Microsoft" }, searchable: true },
   quality: { label: "质量初筛", skill: "$quality-screen", summary: "用质量指标快速排除不符合长期投资标准的标的。", targetLabel: "待筛选标的", targetPlaceholder: { "a-share": "例如：600519 / 贵州茅台", us: "例如：COST / Costco" }, searchable: true },
-  thesis: { label: "投资论文追踪", skill: "$thesis-tracker", summary: "复核已持仓或已研究标的的核心论点是否仍然成立。", targetLabel: "已研究／持仓标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：QQQ / 纳斯达克 100 ETF" }, searchable: true },
+  thesis: { label: "投资逻辑复核", skill: "$thesis-tracker", summary: "复核已持仓或已研究标的的核心逻辑是否仍然成立。", targetLabel: "已研究／持仓标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：QQQ / 纳斯达克 100 ETF" }, searchable: true },
   "dividend-bank": { label: "A 股红利／银行专项", skill: "$a-share-dividend-bank", summary: "适用于银行及高分红标的：红利风格、除权填息与仓位纪律。", targetLabel: "A 股银行／红利标的", targetPlaceholder: "例如：601398 / 工商银行", searchable: true, aShareOnly: true },
 };
 
@@ -30,12 +30,27 @@ const signedPercent = (value) => {
   if (!Number.isFinite(numeric)) return "—";
   return `${numeric > 0 ? "+" : ""}${numeric.toFixed(2)}%`;
 };
-const analysisTitle = (record) => record.target || `${marketLabel[record.market] || ""}${analysisLabel[record.analysis_type] || "分析"}`;
+const researchModeLabel = (record) => {
+  const mode = researchModes[record.research_mode || "deep"] || researchModes.deep;
+  if (record.research_mode === "thesis" && (!record.research_mode_label || record.research_mode_label === "投资论文追踪")) return "投资逻辑复核";
+  return record.research_mode_label || mode.label;
+};
+const userVisibleAnalysisLabel = (record) => record.analysis_type === "research"
+  ? researchModeLabel(record)
+  : analysisLabel[record.analysis_type] || "分析";
+const analysisTitle = (record) => {
+  if (record.analysis_type === "research") {
+    const target = String(record.target || "").trim();
+    return target ? researchModeLabel(record) + " · " + target : researchModeLabel(record);
+  }
+  return record.target || `${marketLabel[record.market] || ""}${analysisLabel[record.analysis_type] || "分析"}`;
+};
+const analysisKicker = (record) => (marketLabel[record.market] || record.market || "市场") + " / " + userVisibleAnalysisLabel(record);
 const analysisOutputMessage = (record, result) => {
-  if (record.status === "queued") return "任务正在队列中等待，尚未开始执行。";
-  if (record.status === "running") return "任务正在由 Codex 执行。完整报告会在执行成功并归档后显示在这里。";
-  if (record.status === "completed") return result || "任务已完成，但未找到已归档报告；请查看执行记录。";
-  return result || record.status_detail || "当前没有可展示的任务输出。";
+  if (record.status === "queued") return "正在排队，轮到后会自动开始分析。";
+  if (record.status === "running") return "正在分析，完成后会在这里显示报告。";
+  if (record.status === "completed") return result || "分析已完成，但暂时没有可打开的报告；请查看分析记录。";
+  return result || record.status_detail || "当前没有可展示的分析结果。";
 };
 const localDateTime = () => {
   const date = new Date();
@@ -174,7 +189,7 @@ async function refreshMacroContext() {
     const result = await api("/api/macro/refresh", { method: "POST", body: "{}" });
     state.dashboard = { ...(state.dashboard || {}), macro_context: result.macro_context };
     renderMacroBoard(result.macro_context);
-    toast("宏观温度板已刷新并保存本机快照");
+    toast("宏观温度板已刷新并保存本机数据");
   } catch (error) {
     toast(`宏观数据刷新失败：${error.message}`);
   } finally {
@@ -196,7 +211,7 @@ function renderMarketSnapshot(root, market, refresh) {
         const direction = change > 0 ? "up" : change < 0 ? "down" : "flat";
         return `<article class="index-card"><span>${escapeHtml(name)}</span><b>${number(item.close)}</b><em class="${direction}">${signedPercent(change)}</em></article>`;
       }).join("")}</div>`
-    : `<div class="index-empty"><div><p class="kicker">${marketName} SNAPSHOT</p><h2>${title}尚未刷新</h2><p>${isAshare ? "点击刷新按钮，或直接开始 A 股收盘复盘；系统会在冻结快照前自动拉取指数与持仓行情。" : "点击刷新按钮，或生成美股晨报；系统会保存标普、纳斯达克与道琼斯的盘面快照。"}</p></div><button class="outline-button" data-refresh-market="${market}">${refreshLabel}</button></div>`;
+    : `<div class="index-empty"><div><p class="kicker">${marketName} SNAPSHOT</p><h2>${title}尚未刷新</h2><p>${isAshare ? "点击刷新按钮，或直接开始 A 股收盘复盘；开始前会更新指数与持仓行情。" : "点击刷新按钮，或生成美股晨报；系统会保存标普、纳斯达克与道琼斯的盘面数据。"}</p></div><button class="outline-button" data-refresh-market="${market}">${refreshLabel}</button></div>`;
 }
 
 function renderAnalysisRows(root, records, selectable) {
@@ -212,16 +227,34 @@ function renderAnalysisRows(root, records, selectable) {
   }));
 }
 
+const positionMoneyFields = new Set(["cost", "close", "market_value"]);
+
+function positionInputDisplayValue(value, key, market) {
+  if (value === null || value === undefined || value === "") return "";
+  if ((typeof value === "number" && !Number.isFinite(value)) || ["NaN", "Infinity", "-Infinity"].includes(String(value).trim())) return "";
+  if (market !== "us" || !positionMoneyFields.has(key)) return String(value);
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric.toFixed(2) : String(value);
+}
+
+function collectPositionFieldValue(input, storedValue) {
+  if (input.dataset.preserveRaw === "true" && input.dataset.userEdited !== "true") return storedValue ?? input.dataset.originalValue ?? "";
+  return input.value.trim();
+}
+
 function positionRow(item, index) {
   const columns = [["symbol", "代码"], ["name", "名称"], ["quantity", "数量"], ["cost", "成本"], ["close", "最新价"], ["market_value", "市值"]];
-  const moneyFields = new Set(["cost", "close", "market_value"]);
   const currency = state.market === "us" ? "$" : "¥";
   const planState = item.intraday_plan ? "已设置" : "未设置";
   return `<tr data-index="${index}">${columns.map(([key, label]) => {
     const loadingQuote = key === "close" && item.quote_loading;
-    const input = `<input aria-label="${label}" data-field="${key}" value="${escapeHtml(item[key] ?? "")}"${loadingQuote ? " disabled placeholder=\"正在获取…\"" : ""} />`;
-    return moneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span>${input}</td>` : `<td>${input}</td>`;
-  }).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr><tr class="position-plan-row"><td colspan="7"><details><summary>盘中纪律 / 收盘前验证 <span class="position-plan-state ${item.intraday_plan ? "configured" : "missing"}">${planState}</span></summary><label><textarea aria-label="盘中纪律 / 收盘前验证" data-position-plan-index="${index}" placeholder="例如：跌至研究区只观察；收回某价位并确认量能后再复核">${escapeHtml(item.intraday_plan || "")}</textarea><small>这是你维护的决策条件，会随每次盘中分析冻结；系统不会从历史报告猜测或覆盖它。</small></label></details></td></tr>`;
+    const rawValue = item[key] ?? "";
+    const displayValue = positionInputDisplayValue(rawValue, key, state.market);
+    const preserveRaw = state.market === "us" && positionMoneyFields.has(key) && rawValue !== "" && rawValue !== null && rawValue !== undefined;
+    const rawAttributes = preserveRaw ? ` data-preserve-raw="true" data-original-value="${escapeHtml(rawValue)}"` : "";
+    const input = `<input aria-label="${label}" data-field="${key}" value="${escapeHtml(displayValue)}"${rawAttributes}${loadingQuote ? " disabled placeholder=\"正在获取…\"" : ""} />`;
+    return positionMoneyFields.has(key) ? `<td class="money-cell"><span class="currency-prefix" aria-hidden="true">${currency}</span>${input}</td>` : `<td>${input}</td>`;
+  }).join("")}<td class="position-actions"><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">档案 ↗</button><button class="remove-button" data-remove-position="${index}" title="删除持仓">×</button></td></tr><tr class="position-plan-row"><td colspan="7"><details><summary>盘中纪律 / 收盘前验证 <span class="position-plan-state ${item.intraday_plan ? "configured" : "missing"}">${planState}</span></summary><label><textarea aria-label="盘中纪律 / 收盘前验证" data-position-plan-index="${index}" placeholder="例如：跌至研究区只观察；收回某价位并确认量能后再复核">${escapeHtml(item.intraday_plan || "")}</textarea><small>这是你维护的决策条件，会按每次盘中分析当时的记录使用；系统不会从历史报告猜测或覆盖它。</small></label></details></td></tr>`;
 }
 
 function watchCard(item, index) {
@@ -282,13 +315,16 @@ function renderMarketEditor() {
     const symbol = String(button.dataset.openInstrument || "").trim();
     if (symbol) void openInstrument(state.market, symbol);
   }));
-  document.querySelectorAll("#position-editor [data-field], #position-editor [data-position-plan-index], #watch-editor [data-watch-field]").forEach((field) => field.addEventListener("change", () => { void saveMarket({ silent: true, refresh: false }); }));
+  document.querySelectorAll("#position-editor [data-field], #position-editor [data-position-plan-index], #watch-editor [data-watch-field]").forEach((input) => {
+    input.addEventListener("input", () => { if (input.dataset.preserveRaw === "true") input.dataset.userEdited = "true"; });
+    input.addEventListener("change", () => { void saveMarket({ silent: true, refresh: false }); });
+  });
 }
 
 function collectMarketEditor() {
   const positions = [...document.querySelectorAll("#position-editor tr[data-index]")].map((row, index) => {
     const { quote_loading, quote_error, ...stored } = state.marketData?.positions?.[index] || {};
-    return { ...stored, ...Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, input.value.trim()])), intraday_plan: document.querySelector(`[data-position-plan-index="${index}"]`)?.value.trim() || "" };
+    return { ...stored, ...Object.fromEntries([...row.querySelectorAll("[data-field]")].map((input) => [input.dataset.field, collectPositionFieldValue(input, stored[input.dataset.field])])), intraday_plan: document.querySelector(`[data-position-plan-index="${index}"]`)?.value.trim() || "" };
   }).filter((item) => item.symbol || item.name);
   const watchlist = [...document.querySelectorAll(".watch-card[data-watch-index]")].map((card, index) => ({ ...(state.marketData?.watchlist?.[index] || {}), ...Object.fromEntries([...card.querySelectorAll("[data-watch-field]")].map((input) => [input.dataset.watchField, input.value.trim()]) ) })).filter((item) => item.symbol || item.name);
   return { positions, watchlist };
@@ -396,14 +432,14 @@ function updateAnalysisForm() {
   $("#analysis-target").placeholder = targetPlaceholder;
   $("#search-analysis-target").hidden = !mode.searchable;
   $("#analysis-target-help").textContent = mode.searchable ? "可按股票名称或代码搜索，选中后自动填写。" : "请填写行业、主题或产业链方向；该模式不需要选择单只股票。";
-  $("#research-mode-note").innerHTML = `<b>${mode.skill}</b> · ${mode.summary}`;
+  $("#research-mode-note").textContent = mode.summary;
   const copy = isResearch
-    ? `本次将优先调用 ${mode.skill}；填写目标与特别关注点后，系统会冻结该市场组合与观察池。`
+    ? "填写目标与特别关注点后，系统会记录本次使用的组合与观察池数据。"
     : type === "close-review"
-      ? `确认后会刷新 ${marketLabel[market]}收盘行情，并冻结真实持仓、观察池和指数快照后执行复盘。${$("#close-review-network").checked ? " 已启用联网补充层，外部资料不会覆盖冻结事实。" : ""}`
+      ? `确认后会更新 ${marketLabel[market]}收盘行情，并记录当时的持仓、观察池和指数数据后开始复盘。${$("#close-review-network").checked ? " 已启用联网补充，外部资料不会替换这些数据。" : ""}`
       : isIntraday
-        ? "确认后会刷新当前盘中行情并冻结真实持仓、观察池和指数快照；Codex 只核验会改变纪律的异动、公告、新闻与行业驱动。"
-      : "晨报会冻结真实持仓、成本、观察池及研究条件；本机 Codex 将按晨报 Skill 自主联网获取行情、新闻、公告与财报日历，并归档来源。";
+        ? "确认后会更新当前盘中行情，并记录当时的持仓、观察池和指数数据；Codex 只核验会改变纪律的异动、公告、新闻与行业驱动。"
+      : "晨报会记录当时的持仓、成本、观察池及研究条件；本机 Codex 会联网获取行情、新闻、公告与财报日历，并保存来源。";
   const label = isResearch ? "开始深度研究" : type === "intraday" ? "刷新行情并开始盘中分析" : type === "close-review" ? "刷新行情并开始复盘" : "联网生成晨报";
   $("#analysis-form-note").innerHTML = `<span>◎</span> ${copy}`;
   $("#analysis-submit-label").textContent = label;
@@ -555,7 +591,7 @@ function showTransactionModal(draft = {}) {
   const quantityStep = isAShare ? "100" : "1";
   const quantityHelp = isAShare ? "A 股每笔按 100 股起、100 股递增" : "美股按整股记录";
   const priceStep = isAShare ? "0.001" : "0.01";
-  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy"${draft.side === "buy" || !draft.side ? " selected" : ""}>买入</option><option value="sell"${draft.side === "sell" ? " selected" : ""}>卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing" name="existing_symbol"><option value="">手动填写新标的</option>${options}</select><small>选择已有持仓会带入最新价快照；选择“手动填写”后可直接输入，或点击下方“查询标的”。</small></label><label>代码<span class="input-with-action"><input name="symbol" required value="${escapeHtml(draft.symbol || "")}" placeholder="例如：601398 / AAPL" /><button id="search-transaction-instrument" class="outline-button compact" type="button">查询标的</button></span></label><label>名称<input name="name" value="${escapeHtml(draft.name || "")}" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="${quantityMin}" step="${quantityStep}" value="${escapeHtml(draft.quantity || "")}" placeholder="${quantityMin}" required /><small>${quantityHelp}</small></label><label>成交价<input name="price" type="number" min="${priceStep}" step="${priceStep}" value="${escapeHtml(draft.price || "")}" placeholder="选择标的后自动带入" required /><small>取最近保存的行情快照，可手动修改。</small></label><label>手续费<input name="fees" type="number" min="0" step="0.01" value="${escapeHtml(draft.fees ?? "0")}" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${escapeHtml(draft.traded_at || localDateTime())}" /></label><label class="full">备注<input name="note" value="${escapeHtml(draft.note || "")}" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
+  openModal(`<div class="modal-head"><p class="kicker">TRADE JOURNAL</p><h2>记录一笔真实交易</h2><p>写入不可覆盖的本机流水，并自动更新当前持仓。卖出会记录已实现盈亏。</p></div><form id="transaction-form" class="modal-form"><label>方向<select name="side"><option value="buy"${draft.side === "buy" || !draft.side ? " selected" : ""}>买入</option><option value="sell"${draft.side === "sell" ? " selected" : ""}>卖出</option></select></label><label>市场<input value="${marketLabel[state.market]}" disabled /></label><label class="full">已有持仓（可选）<select id="transaction-existing" name="existing_symbol"><option value="">手动填写新标的</option>${options}</select><small>选择已有持仓会带入最近保存的价格；选择“手动填写”后可直接输入，或点击下方“查询标的”。</small></label><label>代码<span class="input-with-action"><input name="symbol" required value="${escapeHtml(draft.symbol || "")}" placeholder="例如：601398 / AAPL" /><button id="search-transaction-instrument" class="outline-button compact" type="button">查询标的</button></span></label><label>名称<input name="name" value="${escapeHtml(draft.name || "")}" placeholder="例如：工商银行" /></label><label>成交数量<input name="quantity" type="number" min="${quantityMin}" step="${quantityStep}" value="${escapeHtml(draft.quantity || "")}" placeholder="${quantityMin}" required /><small>${quantityHelp}</small></label><label>成交价<input name="price" type="number" min="${priceStep}" step="${priceStep}" value="${escapeHtml(draft.price || "")}" placeholder="选择标的后自动带入" required /><small>取最近保存的行情价格，可手动修改。</small></label><label>手续费<input name="fees" type="number" min="0" step="0.01" value="${escapeHtml(draft.fees ?? "0")}" /></label><label>成交时间<input name="traded_at" type="datetime-local" value="${escapeHtml(draft.traded_at || localDateTime())}" /></label><label class="full">备注<input name="note" value="${escapeHtml(draft.note || "")}" placeholder="例如：按既定首笔条件买入" /></label><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>取消</button><button class="primary-button" type="submit">写入交易流水</button></div></form>`);
   const fillLatestPrice = (symbol) => {
     const normalized = String(symbol || "").trim().toUpperCase();
     if (!normalized) return;
@@ -628,31 +664,32 @@ async function reverseTransaction(id) {
 function preflightFacts(preflight, analysisType) {
   const quote = preflight.quote_refresh;
   const refreshText = preflight.live_market_research
-    ? "由晨报 Skill 联网获取；网页行情不冻结"
+    ? "由晨报联网获取；页面行情仅供参考"
     : preflight.quotes_refreshed
-    ? `已刷新：${escapeHtml(quote?.provider || "—")} · ${escapeHtml(quote?.fetched_at || "—")}；确认后按此快照冻结`
+    ? `已更新：${escapeHtml(quote?.provider || "—")} · ${escapeHtml(quote?.fetched_at || "—")}；确认后使用这份数据`
     : preflight.refresh_before_freeze
-    ? "确认后会先刷新行情，再冻结快照"
-    : quote ? `将冻结最近行情：${escapeHtml(quote.provider || "—")} · ${escapeHtml(quote.fetched_at || "—")}` : "将冻结当前组合；尚无已保存的行情快照";
+    ? "确认后会先更新行情，再开始分析"
+    : quote ? `使用最近保存的行情：${escapeHtml(quote.provider || "—")} · ${escapeHtml(quote.fetched_at || "—")}` : "使用当前组合；尚无已保存的行情数据";
   const notices = [...preflight.errors.map((text) => `<li class="error">${escapeHtml(text)}</li>`), ...preflight.warnings.map((text) => `<li class="warning">${escapeHtml(text)}</li>`)].join("");
   const price = (item) => item.close === undefined || item.close === null ? "—" : number(item.close);
   const change = (item) => Number.isFinite(Number(item.change_pct)) ? `<em class="${Number(item.change_pct) >= 0 ? "up" : "down"}">${signedPercent(item.change_pct)}</em>` : "";
   const instruments = (items, kind) => items.length ? items.map((item) => `<li><div><b>${escapeHtml(item.name || item.symbol || "—")}</b><span>${escapeHtml(item.symbol || "—")}${kind === "position" ? ` · ${number(item.quantity)} 份` : ""}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">无</li>`;
   const indexes = (preflight.preview?.indexes || []).length ? preflight.preview.indexes.map((item) => `<li><div><b>${escapeHtml(item.name || "—")}</b><span>${escapeHtml(item.provider || quote?.provider || "—")}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">尚无已保存指数快照</li>`;
-  const detailsLabel = preflight.live_market_research ? "查看网页已保存行情（仅供界面参考，不会冻结）" : preflight.quotes_refreshed ? "查看刚刚获取、将被冻结的行情明细" : preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再刷新）" : "查看将被冻结的行情明细";
-  const detailState = preflight.live_market_research ? " · 晨报将自行联网获取并留痕" : preflight.quotes_refreshed ? " · 确认后不再重复抓取" : preflight.refresh_before_freeze ? " · 最终冻结前将重新抓取" : "";
+  const detailsLabel = preflight.live_market_research ? "查看网页已保存行情（仅供界面参考）" : preflight.quotes_refreshed ? "查看刚刚获取、将用于分析的行情明细" : preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再更新）" : "查看本次分析使用的行情明细";
+  const detailState = preflight.live_market_research ? " · 晨报会自行联网获取并记录来源" : preflight.quotes_refreshed ? " · 确认后不再重复抓取" : preflight.refresh_before_freeze ? " · 开始前会再次获取" : "";
   const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(quote?.provider || "—")} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${detailState}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
   const sessionNotice = analysisType === "intraday" && preflight.market_session?.notice ? `<p class="preflight-session-note">${escapeHtml(preflight.market_session.notice)}</p>` : "";
-  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>执行入口</span><b>${preflight.codex_found ? "本机 Codex 已检测到" : "未检测到 Codex；任务会保留待处理"}</b></div></div>${sessionNotice}${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
+  return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>分析服务</span><b>${preflight.codex_found ? "本机 Codex 已就绪" : "未检测到 Codex；分析会暂时停留在待处理"}</b></div></div>${sessionNotice}${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
 }
 
 function showPreflight(payload, preflight) {
   const blocked = !preflight.can_start;
-  const frozenNote = payload.analysis_type === "research" ? "组合、观察池和网页行情会冻结为不可覆盖的输入事实；本机 Codex 将联网补齐公司公开资料，并把外部来源与核验状态写入本次分析档案。" : payload.analysis_type === "morning" ? "本次只冻结真实持仓、成本、观察池和研究条件。Codex 会按晨报 Skill 自主联网抓取行情、指数、新闻、公告与财报日历，并将 URL、时间和核验状态归档；这些联网事实不会改写组合事实。" : payload.analysis_type === "intraday" ? "这份刚刷新完成的盘中行情、真实持仓和观察池会冻结为不可覆盖的输入事实。Codex 只联网核验解释异动所需的公告、新闻和行业资料；外部资料不会替换任何价格、持仓、成本或观察条件。" : payload.network_supplement ? "这份行情会作为不可覆盖的组合与收盘事实冻结。Codex 可联网补充公告、新闻和行业资料，并记录 URL 与时间；外部资料不会替换任何持仓、成本、价格、市值或指数。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取。确认后会将它原样冻结并交给本机 Codex；分析 Skill 只使用这份冻结事实，不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先拉取最新行情，再创建不可覆盖的输入快照并交给本机 Codex。分析 Skill 只使用该冻结快照，不会在报告执行中改写事实。" : "确认后会创建新的、不可覆盖的输入快照，并将任务交给本机 Codex。";
-  const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
-  const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${mode.label}</b><span>${mode.skill}</span></p>` : "";
+  const frozenNote = payload.analysis_type === "research" ? "本次会使用当前组合、观察池和网页行情；Codex 会联网补齐公司公开资料，并把外部来源保存到本次分析记录。不会修改持仓或交易流水。" : payload.analysis_type === "morning" ? "本次会使用当时的持仓、成本、观察池和研究条件。Codex 会联网获取行情、指数、新闻、公告与财报日历，并保存来源；这些资料不会改写组合事实。不会修改持仓。" : payload.analysis_type === "intraday" ? "本次会使用刚更新的盘中行情、持仓和观察池数据。Codex 只核验解释异动所需的公告、新闻和行业资料；不会修改价格、持仓、成本或观察条件。" : payload.network_supplement ? "本次会使用刚更新的收盘行情、持仓、观察池和指数数据。Codex 可联网补充公告、新闻和行业资料并记录来源；不会修改持仓、成本、价格、市值或指数。" : preflight.quotes_refreshed ? "这份行情刚刚由网页获取，确认后会原样用于本次分析；不会再次抓取或改写它。" : preflight.refresh_before_freeze ? "确认后会先获取最新行情，再开始本次分析；不会修改持仓或交易流水。" : "确认后会使用当前组合数据开始本次分析；不会修改持仓或交易流水。";
+ const mode = payload.analysis_type === "research" ? researchModes[payload.research_mode] : null;
+  const visibleTypeLabel = payload.analysis_type === "research" ? researchModeLabel({ ...payload, research_mode_label: preflight.research_mode_label || payload.research_mode_label }) : userVisibleAnalysisLabel(payload);
+  const modeNote = mode ? `<p class="preflight-mode">研究方式：<b>${escapeHtml(visibleTypeLabel)}</b><span>${escapeHtml(mode.summary)}</span></p>` : "";
   const refreshButton = !["research", "morning"].includes(payload.analysis_type) && !preflight.quotes_refreshed ? `<button id="refresh-preflight-quotes" class="outline-button">刷新最新行情</button>` : "";
-  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次冻结快照</h2><p>${marketLabel[payload.market]} · ${analysisLabel[payload.analysis_type]}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight, payload.analysis_type)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button>${refreshButton}<button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
+  openModal(`<div class="modal-head"><p class="kicker">ANALYSIS PREFLIGHT</p><h2>确认本次分析使用的数据</h2><p>${marketLabel[payload.market]} · ${escapeHtml(visibleTypeLabel)}${payload.target ? ` · ${escapeHtml(payload.target)}` : ""}</p>${modeNote}</div>${preflightFacts(preflight, payload.analysis_type)}<p class="modal-footnote">${frozenNote}</p><div class="modal-actions"><button type="button" class="outline-button" data-modal-cancel>返回修改</button>${refreshButton}<button id="confirm-analysis" class="primary-button" ${blocked ? "disabled" : ""}>${blocked ? "请先处理问题" : "确认并开始分析"}</button></div>`);
   $("#refresh-preflight-quotes")?.addEventListener("click", () => refreshPreflightQuotes(payload));
   $("#confirm-analysis")?.addEventListener("click", () => runAnalysis(payload));
 }
@@ -698,7 +735,7 @@ function showIntradaySessionChoice(payload, preflight) {
   const market = payload.market;
   const label = marketLabel[market] || market;
   const notice = escapeHtml(preflight.market_session?.notice || `${label}常规交易已收盘；建议使用收盘复盘。`);
-  openModal(`<div class="modal-head"><p class="kicker">MARKET SESSION</p><h2>${label}已收盘</h2><p>${notice}</p></div><p class="modal-footnote">收盘复盘会刷新并冻结收盘行情，再按真实交易流水、持仓纪律和下一交易日验证项完成复核。若仍选择盘中分析，任务只按异动核验逻辑归档，不会替代收盘复盘。</p><div class="modal-actions"><button id="continue-intraday" class="outline-button">仍按盘中分析</button><button id="switch-to-close-review" class="primary-button">切换至收盘复盘</button></div>`);
+  openModal(`<div class="modal-head"><p class="kicker">MARKET SESSION</p><h2>${label}已收盘</h2><p>${notice}</p></div><p class="modal-footnote">收盘复盘会更新并记录收盘行情，再按真实交易流水、持仓纪律和下一交易日验证项完成复核。若仍选择盘中分析，任务只按异动核验逻辑记录，不会替代收盘复盘。</p><div class="modal-actions"><button id="continue-intraday" class="outline-button">仍按盘中分析</button><button id="switch-to-close-review" class="primary-button">切换至收盘复盘</button></div>`);
   $("#continue-intraday").addEventListener("click", () => {
     payload.after_close_confirmed = true;
     closeModal();
@@ -735,7 +772,7 @@ async function startAnalysis(event) {
       }
     }
     const refreshQuotes = isResearch || analysisType === "intraday" || analysisType === "close-review";
-    if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情快照…" : analysisType === "intraday" ? "正在获取最新盘中行情…" : "正在获取最新收盘行情…"; }
+    if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情…" : analysisType === "intraday" ? "正在获取最新盘中行情…" : "正在获取最新收盘行情…"; }
     await loadAnalysisPreflight(payload, refreshQuotes);
   } catch (error) { toast(error.message); }
   finally { submit.disabled = false; updateAnalysisForm(); }
@@ -743,13 +780,13 @@ async function startAnalysis(event) {
 
 async function runAnalysis(payload) {
   const confirm = $("#confirm-analysis");
-  if (confirm) { confirm.disabled = true; confirm.textContent = "正在冻结快照…"; }
+  if (confirm) { confirm.disabled = true; confirm.textContent = "正在准备分析数据…"; }
   try {
     const result = await api("/api/analyze", { method: "POST", body: JSON.stringify(payload) });
     closeModal();
     state.analyses.unshift(result.record);
     const indexCount = Object.keys(result.quote_refresh?.indexes || {}).length;
-    toast(result.quote_refresh ? `已刷新 ${indexCount} 个大盘指数并冻结快照，任务已进入本机队列` : "已冻结快照，任务已进入本机队列");
+    toast(result.quote_refresh ? `已刷新 ${indexCount} 个大盘指数并保存本次数据，分析已排队` : "本次分析数据已准备好，分析已排队");
     renderLiveAnalyses();
     setTimeout(loadAll, 1200);
   } catch (error) { toast(error.message); }
@@ -759,7 +796,7 @@ function renderLiveAnalyses() {
   const root = $("#live-analyses");
   const active = state.analyses.filter((record) => ["queued", "running", "failed", "blocked"].includes(record.status));
   if (!active.length) {
-    root.innerHTML = `<div class="queue-empty"><div><b>当前没有运行或待处理的任务。</b><span>已完成的报告统一保存在分析记录中。</span></div><button class="quiet-button" data-open-history>打开分析记录 →</button></div>`;
+    root.innerHTML = `<div class="queue-empty"><div><b>当前没有正在进行的分析。</b><span>已完成的报告会保存在分析记录中。</span></div><button class="quiet-button" data-open-history>打开分析记录 →</button></div>`;
     root.querySelector("[data-open-history]")?.addEventListener("click", () => showView("history"));
     return;
   }
@@ -804,25 +841,25 @@ async function showAnalysis(id) {
     state.selectedAnalysis = id;
     const data = await api(`/api/analyses/${encodeURIComponent(id)}`);
     const record = data.record;
-    const openFile = data.has_archived_report ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">打开已归档报告 ↗</a>` : "";
+    const openFile = data.has_archived_report ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">打开报告 ↗</a>` : "";
     const execution = data.execution || {};
     const resultMeta = data.result_meta || {};
     const researchData = data.research_data || {};
     const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : record.status === "running" ? "尚未完成" : "未记录（旧任务）";
-    const logLabels = { "context.json": "冻结输入", "prompt.md": "实际提示词", "execution.json": "执行摘要", "result-meta.json": "归档结果元数据", "research-sources.md": "外部来源核验", "summary.md": "CLI 最后回复（非完整报告）", "codex-events.jsonl": "Codex 事件流", "stdout.log": "标准输出", "stderr.log": "标准错误" };
+    const logLabels = { "context.json": "本次使用的数据", "prompt.md": "分析说明", "execution.json": "执行摘要", "result-meta.json": "结果记录", "research-sources.md": "来源记录", "summary.md": "执行摘要（简版）", "codex-events.jsonl": "过程记录", "stdout.log": "输出记录", "stderr.log": "错误记录" };
     const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
     const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
     const sources = resultMeta.research_sources || researchData.sources || {};
     const sourceSummary = Object.entries(sources).map(([key, item]) => `<span>${escapeHtml(key)}：${escapeHtml(item.status || "missing")}${item.provider ? ` · ${escapeHtml(item.provider)}` : ""}</span>`).join("");
     const errorSummary = resultMeta.error_summary || record.error_summary || {};
     const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
-    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>CLI 执行记录 <span>${escapeHtml(executionStatusLabel[execution.status] || "状态未知")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">此记录创建于执行记录功能启用之前，未保存 CLI 原始日志。</p>`;
-    const recoveryNotice = data.report_is_summary ? `<div class="task-error"><b>完整报告未归档</b><span>这条旧任务只保留了 CLI 最终摘要。可用同一份冻结输入重新生成完整报告，不会刷新或修改组合事实。</span></div>` : "";
-    const recoveryAction = record.status === "queued" ? `<button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button>` : data.report_is_summary ? `<button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button>` : ["failed", "blocked"].includes(record.status) ? `<button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用冻结输入重试"}</button>` : "";
+    const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>分析过程 <span>${escapeHtml(executionStatusLabel[execution.status] || "状态未知")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">这条记录没有保存分析过程日志。</p>`;
+    const recoveryNotice = data.report_is_summary ? `<div class="task-error"><b>完整报告未保存</b><span>这条旧任务只保留了执行摘要。可用同一份原始数据重新生成完整报告，不会刷新或修改组合事实。</span></div>` : "";
+    const recoveryAction = record.status === "queued" ? `<button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button>` : data.report_is_summary ? `<button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button>` : ["failed", "blocked"].includes(record.status) ? `<button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用原始数据重试"}</button>` : "";
     const deleteAction = ["completed", "failed", "blocked", "cancelled"].includes(record.status) ? `<button class="danger-button" data-delete-analysis="${escapeHtml(record.id)}">删除本条记录</button>` : "";
     const taskActions = recoveryAction || deleteAction ? `<div class="task-actions">${recoveryAction}${deleteAction}</div>` : "";
-    const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 已归档报告" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
-    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${marketLabel[record.market]} / ${analysisLabel[record.analysis_type]}</p><h2>${escapeHtml(analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${recoveryNotice}${taskActions}${executionPanel}${content}`;
+    const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
+    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${escapeHtml(analysisKicker(record))}</p><h2>${escapeHtml(record.target || analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${recoveryNotice}${taskActions}${executionPanel}${content}`;
     $("[data-cancel-analysis]")?.addEventListener("click", () => cancelAnalysis(record.id));
     $("[data-retry-analysis]")?.addEventListener("click", () => retryAnalysis(record.id));
     $("[data-regenerate-analysis]")?.addEventListener("click", () => regenerateAnalysis(record.id));
@@ -834,7 +871,7 @@ async function showAnalysis(id) {
 async function cancelAnalysis(id) {
   try {
     await api(`/api/analyses/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" });
-    toast("任务已从队列取消；冻结输入保留在本机");
+    toast("任务已取消；本次使用的数据仍保留在本机");
     await loadAll();
     await showAnalysis(id);
   } catch (error) { toast(error.message); }
@@ -843,7 +880,7 @@ async function cancelAnalysis(id) {
 async function retryAnalysis(id) {
   try {
     const result = await api(`/api/analyses/${encodeURIComponent(id)}/retry`, { method: "POST", body: "{}" });
-    toast("已使用原冻结输入创建一次安全重试");
+    toast("已使用原始数据创建一次安全重试");
     await loadAll();
     await showAnalysis(result.record.id);
   } catch (error) { toast(error.message); }
@@ -852,7 +889,7 @@ async function retryAnalysis(id) {
 async function regenerateAnalysis(id) {
   try {
     const result = await api(`/api/analyses/${encodeURIComponent(id)}/regenerate`, { method: "POST", body: "{}" });
-    toast("已使用原冻结输入创建完整报告重生成任务");
+    toast("已使用原始数据创建完整报告重生成任务");
     await loadAll();
     await showAnalysis(result.record.id);
   } catch (error) { toast(error.message); }
@@ -861,7 +898,7 @@ async function regenerateAnalysis(id) {
 async function deleteAnalysis(id) {
   const record = state.analyses.find((item) => item.id === id);
   const title = record ? analysisTitle(record) : id;
-  const confirmed = window.confirm(`确定删除“${title}”这条分析记录吗？\n\n将永久删除其冻结输入、报告、执行日志和外部来源留痕；不会影响当前持仓、观察池、交易流水或行情数据。`);
+  const confirmed = window.confirm(`确定删除“${title}”这条分析记录吗？\n\n将永久删除本次使用的数据、报告、分析过程和来源记录；不会影响当前持仓、观察池、交易流水或行情数据。`);
   if (!confirmed) return;
   const button = $("[data-delete-analysis]");
   if (button) { button.disabled = true; button.textContent = "正在删除…"; }
@@ -869,7 +906,7 @@ async function deleteAnalysis(id) {
     await api(`/api/analyses/${encodeURIComponent(id)}`, { method: "DELETE" });
     state.selectedAnalysis = null;
     await loadAll();
-    toast("分析记录及其归档文件已删除");
+    toast("分析记录及相关文件已删除");
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "删除本条记录"; }
     toast(error.message);
@@ -914,7 +951,7 @@ function renderDisciplinePanel(data) {
     return `<section class="discipline-panel unsupported"><div><p class="kicker">CURRENT DISCIPLINE</p><h2>观察条件仍由观察池维护</h2><p>首版仅为真实持仓生成盘中纪律草案；观察标的请继续维护“首笔／触发条件”和“暂停／重审条件”。</p></div></section>`;
   }
   const activeSource = versions.length ? versions[versions.length - 1].source : null;
-  const activeMeta = activeSource?.kind === "discipline-draft" ? `来自纪律草案 ${escapeHtml(activeSource.analysis_id || "—")}` : active ? "手动维护；修改会留下版本记录" : "尚未采用任何纪律";
+  const activeMeta = activeSource?.kind === "discipline-draft" ? `来自纪律草案 ${escapeHtml(activeSource.analysis_id || "—")}` : active ? "手动维护；修改会留下版本记录" : "尚未设置正式纪律";
   const current = `<article class="discipline-current"><p class="kicker">CURRENT DISCIPLINE</p><h2>当前已确认纪律</h2><p class="discipline-plan ${active ? "configured" : "missing"}">${escapeHtml(active || "尚未设置。盘中分析会如实提示缺口，不从价格自动反推动作。")}</p><small>${activeMeta} · 共 ${versions.length} 个版本</small></article>`;
   if (!discipline.can_generate) {
     return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT</p><h2>ETF 暂不自动生成</h2><p>请在组合页手动维护盘中纪律；后续将扩展 ETF 的跟踪指数和基金规则模板。</p></article></section>`;
@@ -922,7 +959,7 @@ function renderDisciplinePanel(data) {
   if (!draft) {
     if (pending) {
       const pendingLabel = pending.status === "running" ? "正在生成交易纪律" : "交易纪律正在排队";
-      return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD · ${escapeHtml(pending.status || "queued").toUpperCase()}</p><h2>${pendingLabel}</h2><p>${escapeHtml(pending.status_detail || "本机 Codex 正在依据冻结行情、你的偏好和必要公开资料生成五项行动卡；完成后会显示在这里。")}</p><small>任务 ${escapeHtml(pending.id || "—")} · 生成期间不会修改当前纪律。</small></article></section>`;
+      return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD · ${escapeHtml(pending.status || "queued").toUpperCase()}</p><h2>${pendingLabel}</h2><p>${escapeHtml(pending.status_detail || "本机 Codex 正在依据本次行情、你的偏好和必要公开资料生成五项行动卡；完成后会显示在这里。")}</p><small>任务 ${escapeHtml(pending.id || "—")} · 生成期间不会修改当前纪律。</small></article></section>`;
     }
     return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD</p><h2>还没有交易纪律</h2><p>先选择持仓定位与加减仓态度，再由本机 Codex 生成一张五项行动卡。生成与审阅都不会修改当前规则。</p><button class="primary-button" id="start-discipline-draft">生成交易纪律 →</button></article></section>`;
   }
@@ -956,19 +993,19 @@ function renderInstrumentProfile() {
   const priceCard = `<section class="instrument-quote-card"><div><p class="kicker">LATEST SAVED QUOTE</p><b>${hasPrice ? `${currency}${quoteNumber(quote.close, 3)}` : "暂无行情"}</b><em class="${change > 0 ? "up" : change < 0 ? "down" : "flat"}">${Number.isFinite(change) ? signedPercent(change) : "—"}</em></div><p>来源：${escapeHtml(quote.provider || "未记录")}<br />时间：${escapeHtml(quote.as_of || "未刷新")}</p></section>`;
   const holding = data.position
     ? `<section class="dossier-fact"><p class="kicker">POSITION FACT</p><h2>真实持仓</h2><dl><div><dt>数量</dt><dd>${quoteNumber(data.position.quantity, 4)}</dd></div><div><dt>成本</dt><dd>${currency}${quoteNumber(data.position.cost, 3)}</dd></div><div><dt>市值</dt><dd>${currency}${quoteNumber(data.position.market_value, 2)}</dd></div></dl></section>`
-    : `<section class="dossier-fact watch"><p class="kicker">WATCH CONDITIONS</p><h2>观察条件</h2><dl><div><dt>研究假设</dt><dd>${escapeHtml(data.watch?.thesis || "未填写")}</dd></div><div><dt>首笔条件</dt><dd>${escapeHtml(data.watch?.entry_condition || "未填写")}</dd></div><div><dt>暂停/重审</dt><dd>${escapeHtml(data.watch?.pause_condition || "未填写")}</dd></div></dl></section>`;
+    : `<section class="dossier-fact watch"><p class="kicker">WATCH CONDITIONS</p><h2>观察条件</h2><dl><div><dt>观察池研究假设</dt><dd>${escapeHtml(data.watch?.thesis || "未填写")}</dd></div><div><dt>首笔条件</dt><dd>${escapeHtml(data.watch?.entry_condition || "未填写")}</dd></div><div><dt>暂停条件</dt><dd>${escapeHtml(data.watch?.pause_condition || "未填写")}</dd></div></dl></section>`;
   const disciplinePanel = renderDisciplinePanel(data);
   const radar = profile && instrument.radar_supported
-    ? `<section class="radar-section"><div class="section-heading compact"><div><p class="kicker">RESEARCH RADAR</p><h2>研究视角，而非投资评分</h2><p class="muted-copy">缓存：${escapeHtml(profile.as_of)} · 来源任务：${escapeHtml(profile.analysis_id)}${stale ? " · 已超过建议 30 天更新周期" : ""}</p></div></div><div class="radar-layout"><div>${profileRadarSvg(profile.dimensions || [])}<p class="radar-note">“研究置信度”只表示资料与来源充分度，不代表上涨概率。</p></div><div class="radar-evidence">${(profile.dimensions || []).map((item) => `<article><div><b>${escapeHtml(item.label)}</b><strong>${quoteNumber(item.score, 0)}</strong><span class="data-status ${escapeHtml(item.data_status)}">${escapeHtml(item.data_status === "verified" ? "已核验" : item.data_status === "partial" ? "部分核验" : "资料缺口")}</span></div><p>${escapeHtml((item.evidence || []).join("；"))}</p><small>来源：${escapeHtml((item.source_refs || []).join(" · "))}</small></article>`).join("")}</div></div><div class="profile-summary"><b>研究摘要</b><p>${escapeHtml(profile.summary)}</p><div><span>主要风险：${escapeHtml((profile.key_risks || []).join("；") || "未结构化")}</span><span>下一验证：${escapeHtml((profile.next_validation || []).join("；") || "未结构化")}</span></div></div></section>`
-    : `<section class="profile-empty"><p class="kicker">RESEARCH RADAR</p><h2>${instrument.radar_supported ? "尚无可用的研究雷达" : "此标的暂不显示股票雷达"}</h2><p>${instrument.radar_supported ? escapeHtml(data.profile_error || "档案页不会从旧报告正文猜测分数。点击“生成完整研究”并确认后，系统才会用一次本机 Codex 研究产出可追溯缓存。") : "第一版只支持股票雷达，ETF 的研究报告、行情与历史关联仍可从工作台查看。"}</p></section>`;
+    ? `<section class="radar-section"><div class="section-heading compact"><div><p class="kicker">RESEARCH RADAR</p><h2>研究视角，而非投资评分</h2><p class="muted-copy">缓存：${escapeHtml(profile.as_of)} · 来源任务：${escapeHtml(profile.analysis_id)}${stale ? " · 已超过建议 30 天更新周期" : ""}</p></div></div><div class="radar-layout"><div>${profileRadarSvg(profile.dimensions || [])}<p class="radar-note">“研究置信度”只表示资料与来源充分度，不代表上涨概率。</p></div><div class="radar-evidence">${(profile.dimensions || []).map((item) => `<article><div><b>${escapeHtml(item.label)}</b><strong>${quoteNumber(item.score, 0)}</strong><span class="data-status ${escapeHtml(item.data_status)}">${escapeHtml(item.data_status === "verified" ? "已核验" : item.data_status === "partial" ? "部分核验" : "资料缺口")}</span></div><p>${escapeHtml((item.evidence || []).join("；"))}</p><small>来源：${escapeHtml((item.source_refs || []).join(" · "))}</small></article>`).join("")}</div></div><div class="profile-summary"><b>研究摘要</b><p>${escapeHtml(profile.summary)}</p><div><span>主要风险：${escapeHtml((profile.key_risks || []).join("；") || "暂未整理")}</span><span>下一验证：${escapeHtml((profile.next_validation || []).join("；") || "暂未整理")}</span></div></div></section>`
+    : `<section class="profile-empty"><p class="kicker">RESEARCH RADAR</p><h2>${instrument.radar_supported ? "尚无可用的研究雷达" : "此标的暂不显示股票雷达"}</h2><p>${instrument.radar_supported ? escapeHtml(data.profile_error || "点击“生成完整研究”后，系统会保存本次研究结果并生成股票雷达；不会修改持仓或交易记录。") : "第一版只支持股票雷达，ETF 的研究报告、行情与历史关联仍可从工作台查看。"}</p></section>`;
   const transactionRows = (data.transactions || []).length ? data.transactions.map((item) => `<li><b>${item.side === "buy" ? "买入" : "卖出"}</b><span>${quoteNumber(item.quantity, 4)} × ${currency}${quoteNumber(item.price, 3)} · ${escapeHtml(item.traded_at || item.recorded_at || "—")}</span></li>`).join("") : `<li class="empty">尚无该标的的本机交易流水。</li>`;
   const analyses = data.analyses || [];
   const analysisRows = analyses.length ? analyses.map((item) => {
-    const mode = item.analysis_type === "research" ? researchModes[item.research_mode]?.label : "";
-    const detail = item.status_detail || "未记录任务摘要；可打开归档查看详情。";
-    return `<article class="instrument-analysis-row" data-analysis-history-type="${escapeHtml(item.analysis_type || "other")}" data-analysis-history-association="${escapeHtml(item.association || "unknown")}"><button data-open-instrument-analysis="${escapeHtml(item.id)}"><div class="analysis-history-row-top"><span class="association-badge ${escapeHtml(item.association || "unknown")}">${escapeHtml(item.association_label || "关联任务")}</span><span class="analysis-history-time">${escapeHtml(item.created_at || "—")}</span></div><b>${escapeHtml(analysisLabel[item.analysis_type] || item.analysis_type || "分析")}${mode ? ` · ${escapeHtml(mode)}` : ""}</b><span class="analysis-history-meta">${escapeHtml(statusLabel[item.status] || item.status || "—")}</span><small>${escapeHtml(detail)}</small></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</article>`;
-  }).join("") : `<p class="empty-state compact">尚无关联分析任务。后续研究、晨报或复盘冻结该标的时会自动出现在这里。</p>`;
-  const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按冻结输入关联；“目标研究”是直接研究该标的，“结构化提及”来自报告索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">单股深度研究</option><option value="morning">晨报</option><option value="intraday">盘中分析</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">结构化提及</option><option value="position">冻结持仓</option><option value="watchlist">冻结观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
+    const mode = item.analysis_type === "research" ? userVisibleAnalysisLabel(item) : "";
+    const detail = item.status_detail || "未记录任务摘要；可打开报告查看详情。";
+    return `<article class="instrument-analysis-row" data-analysis-history-type="${escapeHtml(item.analysis_type || "other")}" data-analysis-history-association="${escapeHtml(item.association || "unknown")}"><button data-open-instrument-analysis="${escapeHtml(item.id)}"><div class="analysis-history-row-top"><span class="association-badge ${escapeHtml(item.association || "unknown")}">${escapeHtml(item.association_label || "关联任务")}</span><span class="analysis-history-time">${escapeHtml(item.created_at || "—")}</span></div><b>${escapeHtml(mode || analysisLabel[item.analysis_type] || item.analysis_type || "分析")}</b><span class="analysis-history-meta">${escapeHtml(statusLabel[item.status] || item.status || "—")}</span><small>${escapeHtml(detail)}</small></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</article>`;
+  }).join("") : `<p class="empty-state compact">尚无关联分析任务。后续研究、晨报或复盘使用该标的时会自动出现在这里。</p>`;
+  const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按当时使用的数据关联；“目标研究”是直接研究该标的，“报告中提到”来自报告内容索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">个股研究</option><option value="morning">晨报</option><option value="intraday">盘中分析</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">报告中提到</option><option value="position">当时的持仓</option><option value="watchlist">当时的观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
   root.innerHTML = `${identity}<div class="instrument-top-grid">${priceCard}${holding}</div>${disciplinePanel}${radar}<section class="instrument-history"><article><p class="kicker">TRADE TRAIL</p><h2>关联交易</h2><ul>${transactionRows}</ul></article></section>${analysisHistory}`;
   $("#back-to-portfolio")?.addEventListener("click", () => showView("portfolio"));
   $("#refresh-instrument-quote")?.addEventListener("click", () => void refreshInstrumentQuote());
@@ -1027,13 +1064,13 @@ async function refreshInstrumentQuote() {
 async function startInstrumentResearch() {
   const instrument = state.instrument?.instrument;
   if (!instrument) return;
-  const confirmed = window.confirm(`确认使用本机 Codex 对 ${instrument.name}（${instrument.symbol}）生成完整深度研究吗？\n\n系统会冻结当前${marketLabel[instrument.market]}组合与观察池，并在新的任务档案中保存完整报告、来源留痕及可校验的股票雷达缓存。不会修改持仓、成本或交易流水。`);
+  const confirmed = window.confirm(`确认使用本机 Codex 对 ${instrument.name}（${instrument.symbol}）生成完整深度研究吗？\n\n系统会使用当前${marketLabel[instrument.market]}组合与观察池数据，并保存完整报告、来源记录及可校验的股票雷达缓存。不会修改持仓、成本或交易流水。`);
   if (!confirmed) return;
   const button = $("#start-instrument-research");
   if (button) { button.disabled = true; button.textContent = "正在创建研究…"; }
   try {
     const result = await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/research`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
-    toast("标的研究已创建；完成后请刷新档案查看报告与雷达缓存");
+    toast("标的研究已创建；完成后请刷新档案查看报告与研究雷达");
     await loadAll();
     await openInstrument(instrument.market, instrument.symbol);
     if (result.record?.id) state.selectedAnalysis = result.record.id;
@@ -1046,7 +1083,7 @@ async function startInstrumentResearch() {
 async function startDisciplineDraft() {
   const instrument = state.instrument?.instrument;
   if (!instrument) return;
-  openModal(`<div class="modal-head"><p class="kicker">TRADING DISCIPLINE</p><h2>生成交易纪律</h2><p>为 ${escapeHtml(instrument.name)}（${escapeHtml(instrument.symbol)}）选择你的偏好。系统会生成候选五项行动卡；只有你之后点击“采用”才会改写当前纪律。</p></div><form id="discipline-generator-form" class="modal-form"><label>持仓定位<select name="position_intent"><option value="长期核心">长期核心</option><option value="条件持有">条件持有</option><option value="波段或待确认">波段或待确认</option></select></label><label>加仓态度<select name="add_policy"><option value="只给观察条件">只给观察条件（推荐）</option><option value="条件满足时允许加仓">条件满足时允许加仓</option><option value="暂不加仓">暂不加仓</option></select></label><label>减仓态度<select name="reduce_policy"><option value="估值或仓位过重时复核">估值或仓位过重时复核</option><option value="仅基本面恶化时复核">仅基本面恶化时复核</option></select></label><label class="full">特别要求（可选）<textarea name="special_request" maxlength="500" placeholder="例如：我更看重安全边际；不要把单日波动当成加仓信号。"></textarea><small>会随本次任务冻结；最多 500 字。</small></label><p class="modal-footnote full">模型只生成持有、加仓、减仓、暂停、收盘验证五项行动规则。研究依据和来源保留在草案报告中。</p><div class="modal-actions"><button class="outline-button" type="button" data-modal-cancel>取消</button><button class="primary-button" type="submit">生成候选行动卡 →</button></div></form>`);
+  openModal(`<div class="modal-head"><p class="kicker">TRADING DISCIPLINE</p><h2>生成交易纪律</h2><p>为 ${escapeHtml(instrument.name)}（${escapeHtml(instrument.symbol)}）选择你的偏好。系统会生成候选五项行动卡；只有你之后点击“采用”才会改写当前纪律。</p></div><form id="discipline-generator-form" class="modal-form"><label>持仓定位<select name="position_intent"><option value="长期核心">长期核心</option><option value="条件持有">条件持有</option><option value="波段或待确认">波段或待确认</option></select></label><label>加仓态度<select name="add_policy"><option value="只给观察条件">只给观察条件（推荐）</option><option value="条件满足时允许加仓">条件满足时允许加仓</option><option value="暂不加仓">暂不加仓</option></select></label><label>减仓态度<select name="reduce_policy"><option value="估值或仓位过重时复核">估值或仓位过重时复核</option><option value="仅基本面恶化时复核">仅基本面恶化时复核</option></select></label><label class="full">特别要求（可选）<textarea name="special_request" maxlength="500" placeholder="例如：我更看重安全边际；不要把单日波动当成加仓信号。"></textarea><small>会随本次任务保存；最多 500 字。</small></label><p class="modal-footnote full">模型只生成持有、加仓、减仓、暂停、收盘验证五项行动规则。研究依据和来源保留在草案报告中。</p><div class="modal-actions"><button class="outline-button" type="button" data-modal-cancel>取消</button><button class="primary-button" type="submit">生成候选行动卡 →</button></div></form>`);
   const form = $("#discipline-generator-form");
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1080,7 +1117,7 @@ async function applyDisciplineDraft(analysisId) {
   if (button) { button.disabled = true; button.textContent = "正在采用…"; }
   try {
     await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts/${encodeURIComponent(analysisId)}/apply`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
-    toast("已采用候选纪律；后续盘中分析会冻结这一已确认版本");
+    toast("已采用候选纪律；后续盘中分析会使用这一已确认版本");
     await loadAll();
     await openInstrument(instrument.market, instrument.symbol);
   } catch (error) {
