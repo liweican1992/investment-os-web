@@ -67,6 +67,14 @@ git pull --ff-only
 
 `git pull --ff-only` 不会覆盖本地改动；如果工作树有未处理的修改，请先按自己的版本管理流程处理。
 
+## 单独安装 Sol × Luna 协作 Skill
+
+仓库中的 `skills/sol-luna-sdd-workflow` 可以不安装完整网站而单独使用。把下面这句话发送给本机 Codex：
+
+> 请使用 `$skill-installer` 从 `https://github.com/liweican1992/investment-os-web/tree/main/skills/sol-luna-sdd-workflow` 安装 `sol-luna-sdd-workflow`。安装完成后告诉我，并在下一次使用时先要求我提供 Luna Task ID/对话 ID。
+
+该 Skill 不包含持仓、分析报告、API Key 或 Codex 登录态。安装后在下一轮对话中生效。
+
 ## 数据与隐私
 
 - 源码 checkout 与个人工作区分开保存；默认工作区是 `~/Documents/InvestmentOS`。

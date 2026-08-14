@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sol × Luna SDD 协作"
+  short_description: "按用户确认的 Luna Task ID 派发与监控 SDD 开发"
+  default_prompt: "Use $sol-luna-sdd-workflow with Luna Task ID <threadId> to plan, dispatch, monitor, and review one feature; verify the ID before any work begins."
