@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="report-links.css" />
     <link rel="stylesheet" href="market-snapshot.css" />
     <link rel="stylesheet" href="macro-context.css" />
+    <link rel="stylesheet" href="trend-monitor.css" />
   </head>
   <body>
     <div class="texture"></div>
@@ -49,6 +50,7 @@
           <section class="index-strip market-us" id="us-index-strip" aria-live="polite"></section>
           <section class="index-strip" id="index-strip" aria-live="polite"></section>
           <section id="macro-board" class="macro-board" aria-live="polite"></section>
+          <section id="trend-monitor" class="trend-monitor" aria-live="polite"></section>
           <div class="section-heading"><div><p class="kicker">NEXT ACTION</p><h2>从一个清晰任务开始</h2></div><button class="quiet-button" data-view="studio">打开分析台 →</button></div>
           <div class="action-grid">
             <button class="action-card dark" data-quick="us:morning"><span class="card-number">01</span><b>生成美股晨报</b><small>持仓、观察池和隔夜信息</small><i>→</i></button>
@@ -58,6 +60,10 @@
           </div>
           <div class="section-heading compact"><div><p class="kicker">RECENT REPORTS</p><h2>最近完成的报告</h2></div><button class="quiet-button" data-view="history">查看全部 →</button></div>
           <div class="analysis-list" id="overview-analyses"></div>
+        </section>
+
+        <section class="view" id="view-trends">
+          <div id="trend-panorama" class="trend-panorama" aria-live="polite"></div>
         </section>
 
         <section class="view" id="view-portfolio">
@@ -117,7 +123,7 @@
         </section>
       </main>
     </div>
-    <div id="modal-root"></div><div id="toast" class="toast"></div>
+    <div id="modal-root"></div><div id="trend-detail-root"></div><div id="toast" class="toast"></div>
     <script src="auth-client.js"></script>
     <script src="app.js"></script>
   </body>

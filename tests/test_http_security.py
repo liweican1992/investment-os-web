@@ -97,6 +97,7 @@ class HttpSecurityTests(unittest.TestCase):
             "/report-links.css": "text/css",
             "/market-snapshot.css": "text/css",
             "/macro-context.css": "text/css",
+            "/trend-monitor.css": "text/css",
         }
         for path, content_type in expected_types.items():
             with self.subTest(path=path):

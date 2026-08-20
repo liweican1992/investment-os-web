@@ -24,13 +24,14 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -66,6 +67,7 @@ PUBLIC_ASSETS = {
     "/styles.css": (APP_ROOT / "styles.css", "text/css; charset=utf-8"),
     "/auth.css": (APP_ROOT / "auth.css", "text/css; charset=utf-8"),
     "/macro-context.css": (APP_ROOT / "macro-context.css", "text/css; charset=utf-8"),
+    "/trend-monitor.css": (APP_ROOT / "trend-monitor.css", "text/css; charset=utf-8"),
     "/report-links.css": (APP_ROOT / "report-links.css", "text/css; charset=utf-8"),
     "/market-snapshot.css": (APP_ROOT / "market-snapshot.css", "text/css; charset=utf-8"),
 }
@@ -169,6 +171,16 @@ OPENBB_STATUS_CHECKED_AT = 0.0
 OPENBB_STATUS_CACHE_WORKSPACE = ""
 OPENBB_RUNTIME_CACHE: dict[str, Any] = {}
 OPENBB_RUNTIME_CHECKED_AT = 0.0
+TREND_MONITOR_SCHEMA = "investment-os/trend-monitor-v1"
+TREND_MONITOR_CORE_SYMBOLS = ("SPY", "QQQ", "IWM", "GLD")
+TREND_MONITOR_MODEL = {
+    "ma_days": 20,
+    "atr_days": 20,
+    "base_buffer": 0.005,
+    "atr_buffer_multiplier": 0.35,
+    "min_history_days": 60,
+}
+TREND_MONITOR_LOCK = threading.Lock()
 
 RESEARCH_MODES = {
     "deep": {"label": "完整深度研究", "primary_skill": "investment-research", "supporting_skills": ["uzi"], "required_data": ["quote", "fundamentals", "announcements"]},
@@ -2091,7 +2103,7 @@ def execution_profile(analysis_type: str = "", network_supplement: bool = False)
     if executable:
         try:
             version = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=3, check=False).stdout.strip() or "版本未知"
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             version = "版本读取失败"
     openbb_cli = shutil.which("openbb")
     openbb_python = False
@@ -3185,6 +3197,215 @@ def _yahoo_daily_close_points(result: dict[str, Any]) -> list[tuple[float, Any]]
         if value > 0:
             points.append((value, timestamps[index] if index < len(timestamps) else None))
     return points
+
+
+def trend_monitor_cache_path(paths: dict[str, Path]) -> Path:
+    return paths["market_data"] / "us" / "trend-monitor.json"
+
+
+def read_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
+    payload = read_json(trend_monitor_cache_path(paths), None)
+    if isinstance(payload, dict) and payload.get("schema") == TREND_MONITOR_SCHEMA:
+        return payload
+    return {
+        "schema": TREND_MONITOR_SCHEMA,
+        "generatedAt": None,
+        "cacheStatus": "missing",
+        "provider": "Yahoo Finance public chart endpoint",
+        "model": TREND_MONITOR_MODEL,
+        "summary": {"total": 0, "yes": 0, "neutral": 0, "no": 0, "coreYes": 0, "coreTotal": 0},
+        "records": [],
+        "failures": [],
+    }
+
+
+def _trend_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _trend_sma(values: list[float], window: int) -> float | None:
+    return sum(values[-window:]) / window if len(values) >= window else None
+
+
+def _trend_atr(highs: list[float], lows: list[float], closes: list[float], window: int) -> float | None:
+    if len(closes) < window + 1:
+        return None
+    ranges = [max(highs[index] - lows[index], abs(highs[index] - closes[index - 1]), abs(lows[index] - closes[index - 1])) for index in range(1, len(closes))]
+    return _trend_sma(ranges, window)
+
+
+def fetch_trend_chart(symbol: str) -> dict[str, Any]:
+    encoded = quote(symbol, safe="-._")
+    request = Request(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=6mo&interval=1d&includePrePost=false",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Investment OS; local research)",
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://finance.yahoo.com/",
+        },
+    )
+    payload = json.loads(urlopen(request, timeout=16).read().decode("utf-8"))
+    results = payload.get("chart", {}).get("result") or []
+    if not results:
+        raise ValueError("Yahoo Finance 未返回日线数据")
+    result = results[0]
+    timestamps = result.get("timestamp") or []
+    quotes = result.get("indicators", {}).get("quote") or []
+    quote_rows = quotes[0] if quotes else {}
+    rows: list[dict[str, float]] = []
+    for timestamp, high, low, close in zip(timestamps, quote_rows.get("high") or [], quote_rows.get("low") or [], quote_rows.get("close") or []):
+        values = [_trend_number(value) for value in (high, low, close)]
+        if all(value is not None and value > 0 for value in values):
+            rows.append({"timestamp": float(timestamp), "high": values[0], "low": values[1], "close": values[2]})  # type: ignore[list-item]
+    if len(rows) < TREND_MONITOR_MODEL["min_history_days"]:
+        raise ValueError("有效日线少于 60 根")
+    return {"meta": result.get("meta") or {}, "rows": rows}
+
+
+def trend_signal_for_rows(rows: list[dict[str, float]], live_price: Any = None) -> dict[str, Any]:
+    closes = [row["close"] for row in rows]
+    highs = [row["high"] for row in rows]
+    lows = [row["low"] for row in rows]
+    ma_days = TREND_MONITOR_MODEL["ma_days"]
+    atr_days = TREND_MONITOR_MODEL["atr_days"]
+    daily_states: list[str] = []
+    chart_points: list[dict[str, Any]] = []
+    for end in range(TREND_MONITOR_MODEL["min_history_days"], len(rows) + 1):
+        average = _trend_sma(closes[:end], ma_days)
+        slow_average = _trend_sma(closes[:end], 60)
+        volatility = _trend_atr(highs[:end], lows[:end], closes[:end], atr_days)
+        if average is None or slow_average is None or volatility is None:
+            continue
+        width = max(average * TREND_MONITOR_MODEL["base_buffer"], volatility * TREND_MONITOR_MODEL["atr_buffer_multiplier"])
+        value = closes[end - 1]
+        daily_signal = "YES" if value > average + width else "NO" if value < average - width else "NEUTRAL"
+        daily_states.append(daily_signal)
+        chart_points.append({
+            "timestamp": int(rows[end - 1]["timestamp"]),
+            "close": round(value, 2),
+            "ma20": round(average, 2),
+            "ma60": round(slow_average, 2),
+            "upper": round(average + width, 2),
+            "lower": round(average - width, 2),
+            "signal": daily_signal,
+        })
+    ma20 = _trend_sma(closes, ma_days)
+    ma60 = _trend_sma(closes, 60)
+    atr20 = _trend_atr(highs, lows, closes, atr_days)
+    if ma20 is None or ma60 is None or atr20 is None:
+        raise ValueError("趋势计算所需日线不足")
+    live = _trend_number(live_price)
+    latest_daily = closes[-1]
+    price = live if live is not None and live > 0 else latest_daily
+    tolerance = max(0.02, latest_daily * 0.001)
+    previous_close = closes[-2] if abs(price - latest_daily) <= tolerance else latest_daily
+    width = max(ma20 * TREND_MONITOR_MODEL["base_buffer"], atr20 * TREND_MONITOR_MODEL["atr_buffer_multiplier"])
+    signal = "YES" if price > ma20 + width else "NO" if price < ma20 - width else "NEUTRAL"
+    duration = 1
+    for historical in reversed(daily_states[:-1]):
+        if historical != signal:
+            break
+        duration += 1
+    deviation = (price - ma20) / ma20
+    above_ma60 = price >= ma60
+    if signal == "YES":
+        action_signal, action_rank = (("BUY_HOLD", 6) if above_ma60 else ("REBOUND", 5))
+    elif signal == "NEUTRAL":
+        action_signal, action_rank = (("HOLD_WATCH", 4) if above_ma60 else ("DEFENSIVE_WATCH", 3))
+    else:
+        action_signal, action_rank = (("REDUCE", 2) if above_ma60 else ("SELL_DEFENSIVE", 1))
+    return {
+        "price": round(price, 2),
+        "previousClose": round(previous_close, 2),
+        "ma20": round(ma20, 2),
+        "ma60": round(ma60, 2),
+        "atr20": round(atr20, 2),
+        "buffer": round(width, 2),
+        "bufferPct": round(width / ma20 * 100, 2),
+        "deviationPct": round(deviation * 100, 2),
+        "trendScore": round(abs(deviation) / (atr20 / ma20), 2) if atr20 else None,
+        "signal": signal,
+        "durationDays": duration,
+        "actionSignal": action_signal,
+        "actionRank": action_rank,
+        "chart": chart_points[-90:],
+    }
+
+
+def trend_monitor_universe(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    market = get_market_data(paths, "us")
+    user_groups = (
+        ("position", market.get("positions", [])),
+        ("watchlist", market.get("watchlist", [])),
+    )
+    items: list[dict[str, Any]] = [
+        {"symbol": symbol, "name": symbol, "source": "core", "isCore": True}
+        for symbol in TREND_MONITOR_CORE_SYMBOLS
+    ]
+    seen = set(TREND_MONITOR_CORE_SYMBOLS)
+    for source, user_items in user_groups:
+        for item in user_items:
+            if not isinstance(item, dict):
+                continue
+            symbol = canonical_symbol("us", str(item.get("symbol") or ""))
+            if not symbol or symbol in seen:
+                continue
+            seen.add(symbol)
+            items.append({"symbol": symbol, "name": str(item.get("name") or symbol), "source": source, "isCore": False})
+    return items
+
+
+def refresh_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
+    with TREND_MONITOR_LOCK:
+        universe = trend_monitor_universe(paths)
+        records: list[dict[str, Any]] = []
+        failures: list[dict[str, str]] = []
+        if not universe:
+            raise ValueError("趋势观察范围为空")
+        with ThreadPoolExecutor(max_workers=min(8, len(universe))) as executor:
+            jobs = {executor.submit(fetch_trend_chart, item["symbol"]): item for item in universe}
+            for job in as_completed(jobs):
+                item = jobs[job]
+                try:
+                    chart = job.result()
+                    meta = chart["meta"]
+                    signal = trend_signal_for_rows(chart["rows"], meta.get("regularMarketPrice"))
+                    signal["changePct"] = round((signal["price"] / signal["previousClose"] - 1) * 100, 2) if signal["previousClose"] else None
+                    records.append({
+                        **item,
+                        **signal,
+                        "name": str(meta.get("longName") or meta.get("shortName") or item["name"]),
+                        "currency": meta.get("currency") or "USD",
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    failures.append({"symbol": item["symbol"], "message": str(exc)[:180]})
+        order = {symbol: index for index, symbol in enumerate(TREND_MONITOR_CORE_SYMBOLS)}
+        records.sort(key=lambda item: (not item["isCore"], order.get(item["symbol"], 999), item["symbol"]))
+        ranking = sorted(records, key=lambda item: item.get("trendScore") or 0, reverse=True)
+        for rank, item in enumerate(ranking, start=1):
+            item["strengthRank"] = rank
+        counts = {state: sum(item["signal"] == state for item in records) for state in ("YES", "NEUTRAL", "NO")}
+        core_records = [item for item in records if item["isCore"]]
+        payload = {
+            "schema": TREND_MONITOR_SCHEMA,
+            "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "cacheStatus": "refreshed",
+            "provider": "Yahoo Finance public chart endpoint",
+            "model": TREND_MONITOR_MODEL,
+            "summary": {
+                "total": len(records), "yes": counts["YES"], "neutral": counts["NEUTRAL"], "no": counts["NO"],
+                "coreYes": sum(item["signal"] == "YES" for item in core_records), "coreTotal": len(core_records),
+            },
+            "records": records,
+            "failures": sorted(failures, key=lambda item: item["symbol"]),
+        }
+        with WRITE_LOCK:
+            write_json(trend_monitor_cache_path(paths), payload)
+        return payload
 
 
 def yahoo_daily_close_pair(result: dict[str, Any]) -> tuple[float, float] | None:
@@ -4417,6 +4638,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     }
                 )
                 return
+            if parsed.path == "/api/trend-monitor":
+                self.send_json(read_trend_monitor(self.paths))
+                return
             if parsed.path == "/api/market":
                 market = query.get("market", ["us"])[0]
                 self.send_json(get_market_data(self.paths, market))
@@ -4581,6 +4805,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 return
             if self.path == "/api/openbb/stop":
                 self.send_json({"ok": True, "openbb": stop_openbb_api(self.paths)})
+                return
+            if self.path == "/api/trend-monitor/refresh":
+                self.send_json({"ok": True, "trend_monitor": refresh_trend_monitor(self.paths)})
                 return
             if self.path == "/api/market/refresh-quotes":
                 market = body.get("market", "a-share")

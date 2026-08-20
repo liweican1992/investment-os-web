@@ -4,12 +4,13 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8766/");
 }
 
-const state = { dashboard: null, health: null, market: "us", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null, auth: null };
+const state = { dashboard: null, health: null, trendMonitor: null, trendFilter: "ALL", trendSymbol: null, market: "us", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null, auth: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "交易纪律" };
 const statusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", blocked: "需要处理", cancelled: "已取消" };
 const executionStatusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", timed_out: "已超时", blocked: "需要处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
+let trendDetailReturnFocus = null;
 const researchModes = {
   deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: { "a-share": "例如：600350 / 山东高速", us: "例如：NVDA / 英伟达" }, searchable: true },
   "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：AAPL / Apple" }, searchable: true },
@@ -145,6 +146,7 @@ function showView(view) {
   document.querySelectorAll("[data-view]").forEach((node) => node.classList.toggle("active", node.dataset.view === view));
   updateGlobalRefreshControl(view);
   if (view === "portfolio") loadMarket();
+  if (view === "trends") renderTrendPanorama();
   if (view === "history") renderHistory();
   if (view === "studio") renderLiveAnalyses();
   if (view === "instrument" && state.instrument) renderInstrumentProfile();
@@ -214,6 +216,7 @@ function renderOverview() {
   renderMarketSnapshot("#us-index-strip", "us", markets.us?.last_quote_refresh);
   renderMarketSnapshot("#index-strip", "a-share", markets["a-share"]?.last_quote_refresh);
   renderMacroBoard(state.dashboard?.macro_context);
+  renderTrendMonitor(state.trendMonitor);
   document.querySelectorAll("[data-refresh-market]").forEach((button) => button.addEventListener("click", () => refreshMarketQuotes(button.dataset.refreshMarket)));
   renderAnalysisRows($("#overview-analyses"), state.analyses.filter((record) => record.status === "completed").slice(0, 5), false);
 }
@@ -255,6 +258,121 @@ async function refreshMacroContext() {
     toast(userFacingError(error, "宏观数据暂时无法刷新，请稍后重试"));
   } finally {
     if (button) button.disabled = false;
+  }
+}
+
+const trendSignalLabels = { YES: "趋势偏强", NEUTRAL: "缓冲观察", NO: "风险收缩" };
+const trendActionLabels = { BUY_HOLD: "强势持有", REBOUND: "反弹观察", HOLD_WATCH: "持有观察", DEFENSIVE_WATCH: "防守观察", REDUCE: "考虑收缩", SELL_DEFENSIVE: "防守状态" };
+
+function trendChartPath(points, key, width, height, padding, min, max) {
+  return points.map((point, index) => {
+    const x = padding + (index / Math.max(points.length - 1, 1)) * (width - padding * 2);
+    const y = padding + ((max - Number(point[key])) / Math.max(max - min, 0.01)) * (height - padding * 2);
+    return `${index ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+}
+
+function renderTrendChart(item) {
+  const points = item.chart || [];
+  if (points.length < 2) return `<div class="trend-chart-empty">当前标的暂时没有足够的历史曲线。</div>`;
+  const width = 760;
+  const height = 300;
+  const padding = 22;
+  const values = points.flatMap((point) => [point.close, point.ma20, point.ma60, point.upper, point.lower].map(Number));
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const path = (key) => trendChartPath(points, key, width, height, padding, min, max);
+  const latest = points[points.length - 1];
+  return `<div class="trend-chart-wrap"><svg class="trend-chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(item.symbol)} 价格、MA20、MA60 和 ATR 缓冲边界趋势图"><path class="trend-chart-bound" d="${path("upper")}"/><path class="trend-chart-bound" d="${path("lower")}"/><path class="trend-chart-line ma60" d="${path("ma60")}"/><path class="trend-chart-line ma20" d="${path("ma20")}"/><path class="trend-chart-line close" d="${path("close")}"/><circle class="trend-chart-dot" cx="${(padding + (width - padding * 2)).toFixed(1)}" cy="${(padding + ((max - Number(latest.close)) / Math.max(max - min, 0.01)) * (height - padding * 2)).toFixed(1)}" r="4"/></svg><div class="trend-chart-axis"><span>近 ${points.length} 个交易日</span><b>最新 ${number(item.price)}</b></div></div>`;
+}
+
+function closeTrendDetail() {
+  const root = $("#trend-detail-root");
+  if (!root) return;
+  root.innerHTML = "";
+  document.body.style.overflow = "";
+  state.trendSymbol = null;
+  trendDetailReturnFocus?.focus();
+  trendDetailReturnFocus = null;
+}
+
+function openTrendDetail(symbol) {
+  const item = (state.trendMonitor?.records || []).find((record) => record.symbol === symbol);
+  if (!item) return;
+  trendDetailReturnFocus = document.activeElement;
+  state.trendSymbol = symbol;
+  const aboveMa60 = Number(item.price) >= Number(item.ma60);
+  $("#trend-detail-root").innerHTML = `<div class="trend-detail-backdrop" data-close-trend-detail><aside class="trend-detail-panel" role="dialog" aria-modal="true" aria-labelledby="trend-detail-title" tabindex="-1"><button class="trend-detail-close" type="button" data-close-trend-detail aria-label="关闭趋势详情">×</button><p class="kicker">TREND DETAIL / ${escapeHtml(item.symbol)}</p><h2 id="trend-detail-title">${escapeHtml(item.name || item.symbol)}</h2><div class="trend-detail-status"><b>${trendSignalLabels[item.signal] || "观察"}</b><span>${trendActionLabels[item.actionSignal] || "纪律观察"}</span></div><div class="trend-detail-price"><strong>${number(item.price)}</strong><span class="${Number(item.changePct) > 0 ? "up" : Number(item.changePct) < 0 ? "down" : "flat"}">${signedPercent(item.changePct)} 日变动</span></div><div class="trend-chart-panel"><div class="trend-chart-title"><b>价格趋势与规则边界</b><span>价格 · MA20 · MA60 · ATR 缓冲区</span></div>${renderTrendChart(item)}<div class="trend-chart-legend"><span class="close">价格</span><span class="ma20">MA20</span><span class="ma60">MA60</span><span class="bound">ATR 缓冲边界</span></div></div><div class="trend-detail-grid"><div><span>MA20</span><b>${number(item.ma20)}</b></div><div><span>MA60</span><b>${number(item.ma60)}</b></div><div><span>ATR20</span><b>${number(item.atr20)}</b></div><div><span>缓冲带</span><b>±${number(item.buffer)}</b></div><div><span>MA20 偏离</span><b>${signedPercent(item.deviationPct)}</b></div><div><span>信号持续</span><b>${item.durationDays || 0} 个交易日</b></div></div><div class="trend-detail-reading"><h3>当前信号依据</h3><p>现价 <b>${number(item.price)}</b> ${item.signal === "YES" ? "高于" : item.signal === "NO" ? "低于" : "位于"} MA20 ${item.signal === "NEUTRAL" ? "缓冲区内" : `与缓冲边界的距离为 ${signedPercent(item.deviationPct)}`}。</p><p>现价位于 MA60 <b>${aboveMa60 ? "上方" : "下方"}</b>，因此当前被归类为“${trendActionLabels[item.actionSignal] || "纪律观察"}”。这只是规则化观察，不是交易指令。</p></div></aside></div>`;
+  document.body.style.overflow = "hidden";
+  const panel = $("#trend-detail-root .trend-detail-panel");
+  panel?.focus();
+  $("#trend-detail-root").querySelectorAll("[data-close-trend-detail]").forEach((node) => node.addEventListener("click", (event) => {
+    if (event.target === node || event.target.dataset.closeTrendDetail !== undefined) closeTrendDetail();
+  }));
+}
+
+function renderTrendMonitor(snapshot) {
+  const root = $("#trend-monitor");
+  if (!root) return;
+  const records = snapshot?.records || [];
+  const summary = snapshot?.summary || {};
+  const core = records.filter((item) => item.isCore);
+  const positions = records.filter((item) => item.source === "position");
+  const watchlist = records.filter((item) => item.source === "watchlist");
+  const generated = snapshot?.generatedAt ? new Date(snapshot.generatedAt).toLocaleString("zh-CN", { hour12: false }) : "尚未刷新";
+  const summaryCards = [
+    ["YES", summary.yes || 0, "趋势偏强"],
+    ["NEUTRAL", summary.neutral || 0, "缓冲观察"],
+    ["NO", summary.no || 0, "风险收缩"]
+  ].map(([signal, value, label]) => `<article class="trend-summary-card ${signal.toLowerCase()}"><span>${label}</span><b>${value}</b><small>共 ${summary.total || 0} 个有效标的</small></article>`).join("");
+  const card = (item) => `<button class="trend-card ${String(item.signal || "NEUTRAL").toLowerCase()}" type="button" data-trend-symbol="${escapeHtml(item.symbol)}"><div class="trend-card-head"><div><b>${escapeHtml(item.symbol)}</b><span>${escapeHtml(item.name || item.symbol)}</span></div><em>${trendSignalLabels[item.signal] || "观察"}</em></div><div class="trend-price"><b>${number(item.price)}</b><span class="${Number(item.changePct) > 0 ? "up" : Number(item.changePct) < 0 ? "down" : "flat"}">${signedPercent(item.changePct)}</span></div><dl><div><dt>MA20 偏离</dt><dd>${signedPercent(item.deviationPct)}</dd></div><div><dt>趋势强度</dt><dd>${item.trendScore ?? "—"}</dd></div><div><dt>持续</dt><dd>${item.durationDays || 0} 日</dd></div></dl><small>${trendActionLabels[item.actionSignal] || "纪律观察"} · MA60 ${Number(item.price) >= Number(item.ma60) ? "上方" : "下方"}</small><span class="trend-card-hint">点击查看价格曲线 →</span></button>`;
+  const failures = snapshot?.failures || [];
+  root.innerHTML = `<div class="trend-monitor-head"><div><p class="kicker">RULE-BASED TREND MONITOR</p><h2>趋势纪律板</h2><p>MA20 + ATR 缓冲判断短期状态，MA60 只作慢趋势确认；规则确定、可复核，不参与交易执行。</p><small>来源：Yahoo Finance 日线 · 缓存时间：${escapeHtml(generated)}</small></div><div class="trend-monitor-actions"><button id="open-trend-panorama" class="quiet-button" type="button">进入趋势全景 →</button><button id="refresh-trend" class="outline-button" type="button">刷新趋势数据 ↻</button></div></div>${records.length ? `<div class="trend-summary">${summaryCards}</div><section class="trend-group"><div class="trend-group-head"><h3>核心资产</h3><span>${summary.coreYes || 0} / ${summary.coreTotal || 0} 偏强</span></div><div class="trend-grid">${core.map(card).join("")}</div></section>${positions.length ? `<section class="trend-group"><div class="trend-group-head"><h3>我的持仓</h3><span>${positions.length} 个有效标的</span></div><div class="trend-grid personal">${positions.map(card).join("")}</div></section>` : ""}${watchlist.length ? `<section class="trend-group"><div class="trend-group-head"><h3>我的观察池</h3><span>${watchlist.length} 个有效标的</span></div><div class="trend-grid personal">${watchlist.map(card).join("")}</div></section>` : ""}${failures.length ? `<p class="trend-failures">${failures.length} 个标的暂未取得完整日线，不影响其他结果。</p>` : ""}` : `<div class="trend-empty"><div><h3>趋势缓存尚未建立</h3><p>点击刷新后，将计算核心资产及你当前美股持仓、观察池的趋势状态。</p></div></div>`}`;
+  $("#open-trend-panorama")?.addEventListener("click", () => showView("trends"));
+  $("#refresh-trend")?.addEventListener("click", refreshTrendMonitor);
+  root.querySelectorAll("[data-trend-symbol]").forEach((card) => card.addEventListener("click", () => openTrendDetail(card.dataset.trendSymbol)));
+}
+
+function renderTrendPanorama() {
+  const root = $("#trend-panorama");
+  if (!root) return;
+  const snapshot = state.trendMonitor || {};
+  const records = snapshot.records || [];
+  const filtered = state.trendFilter === "ALL"
+    ? records
+    : records.filter((item) => item.signal === state.trendFilter);
+  const generated = snapshot.generatedAt
+    ? new Date(snapshot.generatedAt).toLocaleString("zh-CN", { hour12: false })
+    : "尚未刷新";
+  const filters = [["ALL", "全部"], ["YES", "趋势偏强"], ["NEUTRAL", "缓冲观察"], ["NO", "风险收缩"]]
+    .map(([value, label]) => `<button class="trend-filter ${state.trendFilter === value ? "active" : ""}" role="tab" aria-selected="${state.trendFilter === value}" data-trend-filter="${value}">${label}<b>${value === "ALL" ? records.length : records.filter((item) => item.signal === value).length}</b></button>`)
+    .join("");
+  const rows = filtered.map((item) => `<button class="trend-panorama-row ${String(item.signal || "NEUTRAL").toLowerCase()}" type="button" data-trend-symbol="${escapeHtml(item.symbol)}"><div class="trend-panorama-symbol"><b>${escapeHtml(item.symbol)}</b><span>${escapeHtml(item.name || item.symbol)}</span></div><span class="trend-panorama-source">${item.isCore ? "核心资产" : item.source === "position" ? "我的持仓" : "我的观察池"}</span><span class="trend-panorama-signal">${trendSignalLabels[item.signal] || "观察"}</span><strong>${number(item.price)}</strong><span class="${Number(item.changePct) > 0 ? "up" : Number(item.changePct) < 0 ? "down" : "flat"}">${signedPercent(item.changePct)}</span><span>MA20 ${signedPercent(item.deviationPct)}</span><span>持续 ${item.durationDays || 0} 日</span><span>${trendActionLabels[item.actionSignal] || "纪律观察"}</span></button>`).join("");
+  root.innerHTML = `<div class="page-heading"><div><p class="kicker">TREND PANORAMA / FULL UNIVERSE</p><h1>趋势<em>全景</em></h1></div><p class="lead">查看本次趋势刷新得到的完整标的列表，并按规则状态筛选。趋势信号仅用于纪律观察，不作为交易执行指令。</p></div><div class="trend-panorama-toolbar"><div class="trend-filters" role="tablist" aria-label="趋势状态筛选">${filters}</div><div class="trend-panorama-meta">来源：${escapeHtml(snapshot.provider || "Yahoo Finance") } · 缓存时间：${escapeHtml(generated)} · ${records.length} 个有效标的</div></div>${records.length ? `<div class="trend-panorama-table"><div class="trend-panorama-header"><span>标的</span><span>范围</span><span>状态</span><span>价格</span><span>日变动</span><span>MA20</span><span>持续</span><span>纪律动作</span></div>${rows || `<p class="trend-empty">当前筛选条件下没有标的。</p>`}</div>` : `<div class="trend-empty"><h3>趋势缓存尚未建立</h3><p>返回首页点击“刷新趋势数据”，再进入趋势全景查看列表。</p></div>`}`;
+  root.querySelectorAll("[data-trend-filter]").forEach((button) => button.addEventListener("click", () => {
+    state.trendFilter = button.dataset.trendFilter;
+    renderTrendPanorama();
+  }));
+  root.querySelectorAll("[data-trend-symbol]").forEach((row) => row.addEventListener("click", () => openTrendDetail(row.dataset.trendSymbol)));
+}
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.trendSymbol) closeTrendDetail();
+});
+
+async function refreshTrendMonitor() {
+  const button = $("#refresh-trend");
+  if (button) { button.disabled = true; button.textContent = "正在计算…"; }
+  try {
+    const result = await api("/api/trend-monitor/refresh", { method: "POST", body: "{}" });
+    state.trendMonitor = result.trend_monitor;
+    renderTrendMonitor(state.trendMonitor);
+    if (activeView() === "trends") renderTrendPanorama();
+    toast("趋势纪律板已刷新并保存到个人工作区");
+  } catch (error) {
+    toast(userFacingError(error, "趋势数据暂时无法刷新，请稍后重试"));
+  } finally {
+    if (button && document.body.contains(button)) button.disabled = false;
   }
 }
 
@@ -1358,7 +1476,7 @@ async function submitModelSelection() {
 
 async function loadAll() {
   try {
-    [state.health, state.dashboard, { items: state.analyses }] = await Promise.all([api("/api/health"), api("/api/dashboard"), api("/api/analyses")]);
+    [state.health, state.dashboard, state.trendMonitor, { items: state.analyses }] = await Promise.all([api("/api/health"), api("/api/dashboard"), api("/api/trend-monitor"), api("/api/analyses")]);
     renderStatus(); renderOverview(); renderLiveAnalyses(); renderHistory();
   } catch (error) { toast("无法连接本机服务，请确认服务已启动后刷新页面"); }
 }
