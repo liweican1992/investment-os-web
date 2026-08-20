@@ -4,7 +4,7 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8766/");
 }
 
-const state = { dashboard: null, health: null, market: "a-share", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null };
+const state = { dashboard: null, health: null, market: "us", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null, auth: null };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "交易纪律" };
 const statusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", blocked: "需要处理", cancelled: "已取消" };
@@ -46,11 +46,20 @@ const analysisTitle = (record) => {
   return record.target || `${marketLabel[record.market] || ""}${analysisLabel[record.analysis_type] || "分析"}`;
 };
 const analysisKicker = (record) => (marketLabel[record.market] || record.market || "市场") + " / " + userVisibleAnalysisLabel(record);
+const analysisStatusDetail = (record) => {
+  if (record.status === "queued") return "正在排队，轮到后会自动开始分析。";
+  if (record.status === "running") return "正在分析，完成后会显示结果。";
+  if (record.status === "completed") return "分析已完成，可打开查看结果。";
+  if (record.status === "cancelled") return "任务已取消。";
+  if (record.status === "failed") return "分析未完成，可打开记录查看处理建议。";
+  if (record.status === "blocked") return "任务需要处理，可打开记录查看下一步。";
+  return "等待执行";
+};
 const analysisOutputMessage = (record, result) => {
   if (record.status === "queued") return "正在排队，轮到后会自动开始分析。";
   if (record.status === "running") return "正在分析，完成后会在这里显示报告。";
   if (record.status === "completed") return result || "分析已完成，但暂时没有可打开的报告；请查看分析记录。";
-  return result || record.status_detail || "当前没有可展示的分析结果。";
+  return result || analysisStatusDetail(record) || "当前没有可展示的分析结果。";
 };
 const localDateTime = () => {
   const date = new Date();
@@ -59,13 +68,65 @@ const localDateTime = () => {
 };
 
 async function api(path, options = {}) {
-  const response = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
+  // 认证头由登录层按需提供：未开启登录时为空对象，行为与改造前完全一致。
+  const authHeaders = window.InvestmentAuth ? await window.InvestmentAuth.authHeaders() : {};
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}), ...authHeaders };
+  const response = await fetch(path, { ...options, headers });
   const data = await response.json().catch(() => ({}));
+  if (response.status === 401) {
+    window.InvestmentAuth?.handleUnauthorized();
+    throw new Error(data.error || "登录状态已失效，请重新登录");
+  }
   if (!response.ok) throw new Error(data.error || "本机服务请求失败");
   return data;
 }
 
 function toast(message) { const root = $("#toast"); root.textContent = message; root.classList.add("show"); setTimeout(() => root.classList.remove("show"), 2800); }
+
+const providerLabels = {
+  sina: "新浪财经",
+  tencent: "腾讯财经",
+  "tencent-finance": "腾讯财经",
+  eastmoney: "东方财富",
+  "yahoo-finance": "Yahoo Finance",
+  "frankfurter-dxy-calculated": "公开汇率数据",
+  "openbb/yfinance": "公开行情来源",
+  mixed: "多个公开行情来源",
+  unavailable: "暂无可用行情来源",
+};
+
+function providerLabel(provider) {
+  const value = String(provider || "").trim();
+  return providerLabels[value] || (value ? "公开数据来源" : "来源未记录");
+}
+
+function userFacingError(error, fallback = "操作未完成，请稍后重试") {
+  const message = String(error?.message || "");
+  if (/登录状态|unauthorized|\b401\b/i.test(message)) return "登录状态已失效，请重新登录";
+  if (/timeout|timed out|超时/i.test(message)) return "数据请求超时，请稍后重试";
+  if (/network|connection|连接|fetch/i.test(message)) return "暂时无法连接数据服务，请稍后重试";
+  return fallback;
+}
+
+function fallbackItems(refresh) {
+  const names = (refresh?.fallbacks || []).map((item) => String(item).split(/[：:]/)[0]).filter(Boolean);
+  return [...new Set(names)].map((name) => `${name}：已自动切换备用行情来源`);
+}
+
+const sourceStatusLabels = {
+  ready: "已获取",
+  partial: "部分获取",
+  missing: "暂无数据",
+  error: "获取失败",
+};
+
+function sourceStatusLabel(status) {
+  return sourceStatusLabels[String(status || "missing")] || "状态未记录";
+}
+
+function userFacingNotices(items, tone) {
+  return (items || []).map(() => `<li class="${tone}">${tone === "error" ? "部分必要数据尚未准备好，请稍后重试。" : "部分数据暂未获取，分析会按现有数据继续。"}</li>`).join("");
+}
 
 function activeView() {
   return document.querySelector(".view.active")?.id?.replace("view-", "") || "overview";
@@ -74,7 +135,7 @@ function activeView() {
 function updateGlobalRefreshControl(view = activeView()) {
   const button = $("#refresh-all");
   const isHistory = view === "history";
-  const label = isHistory ? "刷新分析任务状态" : "刷新 A 股和美股行情并重新载入数据";
+  const label = isHistory ? "刷新分析任务状态" : "刷新美股和 A 股行情并重新载入数据";
   button.title = label;
   button.setAttribute("aria-label", label);
 }
@@ -115,7 +176,7 @@ function renderOpenBBStatus(status) {
   const compatibilityNote = config.startup_mode === "compatibility-no-lifespan" ? "当前以兼容模式启动，跳过会因本机证书失败的 CFTC 初始化钩子。" : "";
   const message = running
     ? `${escapeHtml(status.api_title || "OpenBB Platform API")}${status.api_version ? ` · ${escapeHtml(status.api_version)}` : ""}`
-    : status.runtime_ready ? "API 未常驻；可按需启动，停止后不影响已保存的行情快照。" : escapeHtml(status.runtime_error || "未找到可用的 OpenBB SDK/API 环境。");
+    : status.runtime_ready ? "API 未常驻；可按需启动，停止后不影响已保存的行情快照。" : "当前未找到可用的行情扩展环境。";
   root.innerHTML = `<article class="openbb-card ${escapeHtml(status.state)}"><div class="openbb-card-head"><div><p class="kicker">OPENBB LOCAL API</p><h2>${escapeHtml(status.label || "检测中")}</h2></div><span class="service-state ${escapeHtml(status.state)}">${running ? "RUNNING" : status.state === "stopped" ? "READY" : "MISSING"}</span></div><p>${message}</p><div class="openbb-config"><span>地址：<code>${escapeHtml(config.url || "—")}</code></span><span>运行时：<code>${escapeHtml(config.python || "—")}</code></span></div><div class="openbb-actions">${action}<button id="openbb-refresh" class="outline-button">刷新状态 ↻</button></div><small>${running && !status.managed ? "检测到外部启动的 API；为保护其他任务，网页不会提供停止操作。" : `${compatibilityNote} 启动日志会保存在本机 logs/openbb-api.log。`}</small></article>`;
   $("#openbb-toggle")?.addEventListener("click", () => toggleOpenBB(running));
   $("#openbb-refresh")?.addEventListener("click", refreshOpenBB);
@@ -126,7 +187,7 @@ async function refreshOpenBB() {
     const status = await api("/api/openbb/status");
     state.health = { ...(state.health || {}), openbb: status };
     renderOpenBBStatus(status);
-  } catch (error) { toast(`OpenBB 状态检查失败：${error.message}`); }
+  } catch (error) { toast(userFacingError(error, "行情服务状态暂时无法检查，请稍后重试")); }
 }
 
 async function toggleOpenBB(running) {
@@ -138,20 +199,20 @@ async function toggleOpenBB(running) {
     renderOpenBBStatus(result.openbb);
     toast(running ? "OpenBB API 已停止" : "OpenBB API 已启动并通过本机健康检查");
   } catch (error) {
-    toast(`OpenBB 操作失败：${error.message}`);
+    toast(userFacingError(error, "行情服务操作未完成，请稍后重试"));
     await refreshOpenBB();
   }
 }
 
 function renderOverview() {
   const markets = state.dashboard?.markets || {};
-  $("#market-pulse").innerHTML = ["a-share", "us"].map((market) => {
+  $("#market-pulse").innerHTML = ["us", "a-share"].map((market) => {
     const item = markets[market] || {};
     const value = item.market_value ? `${market === "a-share" ? "¥" : "$"}${number(item.market_value)}` : "尚未录入";
     return `<article class="pulse-card ${market === "us" ? "us" : ""}"><div class="pulse-top"><span>${marketLabel[market].toUpperCase()} PORTFOLIO</span><span>LOCAL</span></div><h2>${value}</h2><p>真实持仓估值（由最近保存的价格计算）</p><div class="stat-line"><span>${item.positions || 0} 个持仓</span><span>${item.watchlist_count || 0} 个观察标的</span></div></article>`;
   }).join("");
-  renderMarketSnapshot("#index-strip", "a-share", markets["a-share"]?.last_quote_refresh);
   renderMarketSnapshot("#us-index-strip", "us", markets.us?.last_quote_refresh);
+  renderMarketSnapshot("#index-strip", "a-share", markets["a-share"]?.last_quote_refresh);
   renderMacroBoard(state.dashboard?.macro_context);
   document.querySelectorAll("[data-refresh-market]").forEach((button) => button.addEventListener("click", () => refreshMarketQuotes(button.dataset.refreshMarket)));
   renderAnalysisRows($("#overview-analyses"), state.analyses.filter((record) => record.status === "completed").slice(0, 5), false);
@@ -173,7 +234,7 @@ function renderMacroBoard(snapshot) {
       const status = item.status || "missing";
       const direction = Number(change) > 0 ? "up" : Number(change) < 0 ? "down" : "flat";
       const staleNote = status === "stale" ? "；本次刷新失败，沿用上一份有效值" : status === "missing" ? "；暂无可用数据" : "";
-      return `<article class="macro-card ${status}"><div class="macro-card-top"><span>${escapeHtml(item.label || item.key)}</span><em class="macro-status ${status}">${macroStatusLabels[status] || status}</em></div><div class="macro-value-row"><b>${item.value === null || item.value === undefined ? "—" : number(item.value)}</b><small>${escapeHtml(item.unit || "")}</small>${item.value !== null && Number.isFinite(Number(change)) ? `<em class="${direction}">${isSpread ? `${Number(change) >= 0 ? "+" : ""}${number(change)}` : signedPercent(change)}</em>` : ""}</div>${isSpread && Number(item.value) < 0 ? `<span class="macro-inverted">倒挂</span>` : ""}<small class="macro-meta">${escapeHtml(item.as_of || "日期未记录")} · ${escapeHtml(item.provider || "来源未记录")}${staleNote}</small></article>`;
+      return `<article class="macro-card ${status}"><div class="macro-card-top"><span>${escapeHtml(item.label || item.key)}</span><em class="macro-status ${status}">${macroStatusLabels[status] || status}</em></div><div class="macro-value-row"><b>${item.value === null || item.value === undefined ? "—" : number(item.value)}</b><small>${escapeHtml(item.unit || "")}</small>${item.value !== null && Number.isFinite(Number(change)) ? `<em class="${direction}">${isSpread ? `${Number(change) >= 0 ? "+" : ""}${number(change)}` : signedPercent(change)}</em>` : ""}</div>${isSpread && Number(item.value) < 0 ? `<span class="macro-inverted">倒挂</span>` : ""}<small class="macro-meta">${escapeHtml(item.as_of || "日期未记录")} · ${escapeHtml(providerLabel(item.provider))}${staleNote}</small></article>`;
     }).join("")}</div></section>`;
   }).join("");
   const headline = snapshot?.headline?.text || "宏观数据尚未刷新";
@@ -191,7 +252,7 @@ async function refreshMacroContext() {
     renderMacroBoard(result.macro_context);
     toast("宏观温度板已刷新并保存本机数据");
   } catch (error) {
-    toast(`宏观数据刷新失败：${error.message}`);
+    toast(userFacingError(error, "宏观数据暂时无法刷新，请稍后重试"));
   } finally {
     if (button) button.disabled = false;
   }
@@ -204,9 +265,11 @@ function renderMarketSnapshot(root, market, refresh) {
   const refreshLabel = isAshare ? "刷新盘面" : "刷新美股盘面";
   const indexes = refresh?.indexes || {};
   const indexItems = Object.entries(indexes);
-  const fallbackNote = (refresh?.fallbacks || []).length ? `<small class="source-fallback">${escapeHtml((refresh.fallbacks || []).slice(0, 2).join("；"))}${(refresh.fallbacks || []).length > 2 ? "；另有降级项" : ""}</small>` : "";
+  const fallbackNote = (refresh?.fallbacks || []).length
+    ? `<details class="source-fallback"><summary>部分数据源暂不可用，已自动切换备用来源，当前行情可正常使用 <span>查看详情</span></summary><ul>${fallbackItems(refresh).map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></details>`
+    : "";
   $(root).innerHTML = indexItems.length
-    ? `<div class="index-strip-head"><div><p class="kicker">${marketName} SNAPSHOT</p><h2>${title}</h2></div><div class="snapshot-actions"><span>来源：${escapeHtml(refresh.provider || "—")} · ${escapeHtml(refresh.fetched_at || "—")}</span>${fallbackNote}<button class="snapshot-refresh" data-refresh-market="${market}">${refreshLabel} <b>↻</b></button></div></div><div class="index-grid">${indexItems.map(([name, item]) => {
+    ? `<div class="index-strip-head"><div><p class="kicker">${marketName} SNAPSHOT</p><h2>${title}</h2></div><div class="snapshot-actions"><span>来源：${escapeHtml(providerLabel(refresh.provider))} · ${escapeHtml(refresh.fetched_at || "—")}</span>${fallbackNote}<button class="snapshot-refresh" data-refresh-market="${market}">${refreshLabel} <b>↻</b></button></div></div><div class="index-grid">${indexItems.map(([name, item]) => {
         const change = Number(item.change_pct);
         const direction = change > 0 ? "up" : change < 0 ? "down" : "flat";
         return `<article class="index-card"><span>${escapeHtml(name)}</span><b>${number(item.close)}</b><em class="${direction}">${signedPercent(change)}</em></article>`;
@@ -219,8 +282,8 @@ function renderAnalysisRows(root, records, selectable) {
   root.innerHTML = records.map((record) => {
     const directFile = record.status === "completed" && !selectable;
     const tag = directFile ? "a" : "button";
-    const fileAttributes = directFile ? `href="/reports/${encodeURIComponent(record.id)}"` : "";
-    return `<${tag} class="analysis-row ${state.selectedAnalysis === record.id ? "selected" : ""}" data-analysis-id="${escapeHtml(record.id)}" ${fileAttributes}><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div class="analysis-copy"><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(record.status_detail || "等待执行")}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></${tag}>`;
+    const fileAttributes = directFile ? `href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener"` : "";
+    return `<${tag} class="analysis-row ${state.selectedAnalysis === record.id ? "selected" : ""}" data-analysis-id="${escapeHtml(record.id)}" ${fileAttributes}><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div class="analysis-copy"><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(analysisStatusDetail(record))}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></${tag}>`;
   }).join("");
   root.querySelectorAll("[data-analysis-id]").forEach((button) => button.addEventListener("click", () => {
     if (selectable) showAnalysis(button.dataset.analysisId);
@@ -264,7 +327,7 @@ function watchCard(item, index) {
   const change = Number(item.change_pct);
   const currency = state.market === "us" ? "$" : "¥";
   const quoteSummary = hasQuote
-    ? `<div class="watch-quote"><span>最新价</span><b>${currency}${number(quote)}</b>${Number.isFinite(change) ? `<em class="${change >= 0 ? "up" : "down"}">${signedPercent(change)}</em>` : ""}<small>${escapeHtml(item.quote_provider || "—")} · ${escapeHtml(item.quote_asof || "时间未记录")}</small></div>`
+    ? `<div class="watch-quote"><span>最新价</span><b>${currency}${number(quote)}</b>${Number.isFinite(change) ? `<em class="${change >= 0 ? "up" : "down"}">${signedPercent(change)}</em>` : ""}<small>${escapeHtml(providerLabel(item.quote_provider))} · ${escapeHtml(item.quote_asof || "时间未记录")}</small></div>`
     : `<div class="watch-quote missing"><span>尚未获取报价</span><small>点击“刷新${marketLabel[state.market]}盘面”后同步观察池</small></div>`;
   return `<article class="watch-card" data-watch-index="${index}"><header class="watch-card-header"><div class="watch-identity"><input class="watch-name-input" aria-label="股票名称" data-watch-field="name" value="${escapeHtml(item.name || "未命名标的")}" /><button class="profile-link" data-open-instrument="${escapeHtml(item.symbol || "")}" title="打开标的档案">打开档案 <span>↗</span></button></div><div class="watch-card-tools"><label class="watch-symbol-chip"><span>${marketTag}</span><input aria-label="证券代码" data-watch-field="symbol" value="${escapeHtml(item.symbol || "代码")}" /></label><button class="remove-button watch-remove-button" data-remove-watch="${index}" title="移出观察池" aria-label="移出观察池">移出观察池</button></div></header>${quoteSummary}<label>研究假设<textarea data-watch-field="thesis">${escapeHtml(item.thesis || "")}</textarea></label><label>首笔 / 触发条件<input data-watch-field="entry_condition" value="${escapeHtml(item.entry_condition || "")}" /></label><label>暂停 / 重审条件<input data-watch-field="pause_condition" value="${escapeHtml(item.pause_condition || "")}" /></label><label>状态<input data-watch-field="status" value="${escapeHtml(item.status || "watch")}" /></label></article>`;
 }
@@ -282,7 +345,7 @@ async function loadMarket() {
   try {
     state.marketData = await api(`/api/market?market=${encodeURIComponent(state.market)}`);
     renderMarketEditor();
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "组合数据暂时无法读取，请稍后重试")); }
 }
 
 function renderMarketEditor() {
@@ -292,8 +355,8 @@ function renderMarketEditor() {
   $("#position-count").textContent = `${positions.length} 项`;
   const currencyLabel = state.market === "us" ? "美元" : "元";
   document.querySelectorAll("[data-money-heading]").forEach((heading) => { heading.textContent = `${heading.dataset.moneyHeading === "market_value" ? "市值" : heading.dataset.moneyHeading === "close" ? "最新价" : "成本"}（${currencyLabel}）`; });
-  const fallbackNote = refresh?.fallbacks?.length ? ` · 已降级 ${refresh.fallbacks.length} 项（${refresh.fallbacks[0]}）` : "";
-  $("#market-updated").textContent = refresh ? `${marketLabel[state.market]} · 行情：${refresh.provider} · ${refresh.fetched_at} · ${Object.keys(refresh.indexes || {}).length} 个指数${fallbackNote}` : `${marketLabel[state.market]} · 仅保存到本机文件工作区`;
+  const fallbackNote = refresh?.fallbacks?.length ? " · 部分来源已自动切换" : "";
+  $("#market-updated").textContent = refresh ? `${marketLabel[state.market]} · 行情来源：${providerLabel(refresh.provider)} · ${refresh.fetched_at} · ${Object.keys(refresh.indexes || {}).length} 个指数${fallbackNote}` : `${marketLabel[state.market]} · 仅保存到本机文件工作区`;
   $("#watch-heading").textContent = `${marketLabel[state.market]}观察池与条件`;
   $("#watch-help").textContent = `${marketLabel[state.market]}观察池只记录未持有但持续研究的标的；变更会自动保存并进入该市场的晨报和复盘。`;
   $("#position-editor").innerHTML = positions.length ? positions.map(positionRow).join("") : `<tr><td colspan="7">尚无持仓。点击“新增持仓”开始维护。</td></tr>`;
@@ -343,7 +406,7 @@ function saveMarket({ successMessage = "已自动保存到本机工作区", sile
         if (state.market === market) await loadMarket();
       }
       return true;
-    } catch (error) { toast(error.message); return false; }
+    } catch (error) { toast(userFacingError(error, "组合变更暂时无法保存，请稍后重试")); return false; }
   };
   const pending = marketSaveQueue.catch(() => undefined).then(save);
   marketSaveQueue = pending.catch(() => undefined);
@@ -365,7 +428,7 @@ async function refreshMarketQuotes(market, { reload = true, notify = true } = {}
     }
     return { market, result };
   } catch (error) {
-    if (notify) toast(`${marketLabel[market]}行情刷新失败：${error.message}`);
+    if (notify) toast(userFacingError(error, `${marketLabel[market]}行情暂时无法刷新，请稍后重试`));
     return { market, error };
   }
   finally { controls.forEach((button) => { button.disabled = false; }); }
@@ -376,14 +439,14 @@ async function refreshAllMarketQuotes() {
   button.disabled = true;
   button.textContent = "…";
   try {
-    const outcomes = await Promise.all(["a-share", "us"].map((market) => refreshMarketQuotes(market, { reload: false, notify: false })));
+    const outcomes = await Promise.all(["us", "a-share"].map((market) => refreshMarketQuotes(market, { reload: false, notify: false })));
     const refreshed = outcomes.filter((item) => item?.result);
     const failed = outcomes.filter((item) => item?.error);
     await loadAll();
     if ($("#view-portfolio").classList.contains("active")) await loadMarket();
     toast(failed.length
       ? `已刷新 ${refreshed.map((item) => marketLabel[item.market]).join("、") || "部分市场"}；${failed.map((item) => marketLabel[item.market]).join("、")}待重试`
-      : "A 股和美股行情已刷新");
+      : "美股和 A 股行情已刷新");
   } finally {
     button.disabled = false;
     button.textContent = "↻";
@@ -455,8 +518,8 @@ function openModal(content) {
 
 function instrumentSearchCopy(market, mode) {
   const source = market === "a-share"
-    ? "按股票名称、拼音或六码代码搜索。结果来自东方财富公开证券目录。"
-    : "按公司名称或代码搜索。结果来自 Yahoo Finance。";
+    ? "按股票名称、拼音或六码代码搜索。结果来自公开证券目录。"
+    : "按公司名称或代码搜索。结果来自公开证券目录。";
   if (mode === "research") return `${source} 选中后会填入本次深度研究，不会修改组合或观察池。`;
   if (mode === "position") return `${source} 选中后会带入真实持仓编辑行；请再填写数量和成本，字段修改后自动保存。`;
   if (mode === "transaction") return `${source} 选中后会带回当前交易表单，保留已经填写的数量、价格和备注。`;
@@ -500,10 +563,10 @@ async function addPositionInstrument(item) {
     toast(`已带入 ${position.name}（${item.symbol}）及最新价 ${number(position.close)}；请填写数量和成本`);
   } catch (error) {
     delete position.quote_loading;
-    position.quote_error = error.message;
+    position.quote_error = true;
     renderMarketEditor();
     document.querySelector(`#position-editor tr[data-index="${state.marketData.positions.length - 1}"] [data-field="quantity"]`)?.focus();
-    toast(`已带入 ${item.name}（${item.symbol}），但最新价暂未获取：${error.message}`);
+    toast(`已带入 ${item.name}（${item.symbol}），但最新价暂未获取；你可以手动填写`);
   }
 }
 
@@ -513,8 +576,24 @@ function selectResearchInstrument(item) {
   toast(`已选择 ${item.name}（${item.symbol}）作为研究标的`);
 }
 
-function selectTransactionInstrument(item, transactionDraft = {}) {
-  showTransactionModal({ ...transactionDraft, existing_symbol: "", symbol: item.symbol, name: item.name });
+async function selectTransactionInstrument(item, transactionDraft = {}) {
+  const draft = { ...transactionDraft, existing_symbol: "", symbol: item.symbol, name: item.name };
+  showTransactionModal(draft);
+  const form = $("#transaction-form");
+  const price = form?.elements.price;
+  if (!price || Number(price.value) > 0) return;
+  price.placeholder = "正在获取最新价…";
+  try {
+    const result = await api(`/api/instruments/${encodeURIComponent(state.market)}/${encodeURIComponent(item.symbol)}/quote`);
+    const latest = Number(result.quote?.close);
+    if (Number.isFinite(latest) && latest > 0) {
+      price.value = String(latest);
+      toast(`已带入 ${item.name}（${item.symbol}）及最新价 ${number(latest)}`);
+    }
+  } catch (error) {
+    price.placeholder = "最新价暂未获取，可手动填写";
+    toast(`已带入 ${item.name}（${item.symbol}），但最新价暂未获取；你可以手动填写`);
+  }
 }
 
 async function selectInstrument(mode, item, context = {}) {
@@ -548,9 +627,10 @@ async function submitInstrumentSearch(event) {
     const market = form.dataset.market || state.market;
     const mode = form.dataset.mode || "watch";
     const result = await api(`/api/instruments/search?market=${encodeURIComponent(market)}&q=${encodeURIComponent(term)}`);
-    renderInstrumentResults(result.results || [], `${result.provider || "公开证券目录"}${result.fallback ? ` · ${result.fallback}` : ""}`, mode, state.instrumentSearch || {});
+    const source = result.fallback ? "主证券目录暂不可用，已自动切换备用目录" : `来自${providerLabel(result.provider)}`;
+    renderInstrumentResults(result.results || [], source, mode, state.instrumentSearch || {});
   } catch (error) {
-    $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty error">${escapeHtml(error.message)}。你仍可手动填写。</div>`;
+    $("#instrument-search-results").innerHTML = `<div class="instrument-search-empty error">证券目录暂时无法查询。你仍可手动填写。</div>`;
   } finally {
     submit.disabled = false;
     submit.textContent = "搜索";
@@ -637,7 +717,7 @@ async function submitTransaction(event) {
     await loadAll();
     await loadMarket();
   } catch (error) {
-    toast(error.message);
+    toast(userFacingError(error, "交易记录暂时无法保存，请检查填写内容后重试"));
     submit.disabled = false;
   }
 }
@@ -657,7 +737,7 @@ async function reverseTransaction(id) {
     await loadMarket();
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "删除并恢复持仓"; }
-    toast(error.message);
+    toast(userFacingError(error, "这笔交易暂时无法撤销，请稍后重试"));
   }
 }
 
@@ -666,18 +746,18 @@ function preflightFacts(preflight, analysisType) {
   const refreshText = preflight.live_market_research
     ? "由晨报联网获取；页面行情仅供参考"
     : preflight.quotes_refreshed
-    ? `已更新：${escapeHtml(quote?.provider || "—")} · ${escapeHtml(quote?.fetched_at || "—")}；确认后使用这份数据`
+    ? `已更新：${escapeHtml(providerLabel(quote?.provider))} · ${escapeHtml(quote?.fetched_at || "—")}；确认后使用这份数据`
     : preflight.refresh_before_freeze
     ? "确认后会先更新行情，再开始分析"
-    : quote ? `使用最近保存的行情：${escapeHtml(quote.provider || "—")} · ${escapeHtml(quote.fetched_at || "—")}` : "使用当前组合；尚无已保存的行情数据";
-  const notices = [...preflight.errors.map((text) => `<li class="error">${escapeHtml(text)}</li>`), ...preflight.warnings.map((text) => `<li class="warning">${escapeHtml(text)}</li>`)].join("");
+    : quote ? `使用最近保存的行情：${escapeHtml(providerLabel(quote.provider))} · ${escapeHtml(quote.fetched_at || "—")}` : "使用当前组合；尚无已保存的行情数据";
+  const notices = userFacingNotices(preflight.errors, "error") + userFacingNotices(preflight.warnings, "warning");
   const price = (item) => item.close === undefined || item.close === null ? "—" : number(item.close);
   const change = (item) => Number.isFinite(Number(item.change_pct)) ? `<em class="${Number(item.change_pct) >= 0 ? "up" : "down"}">${signedPercent(item.change_pct)}</em>` : "";
   const instruments = (items, kind) => items.length ? items.map((item) => `<li><div><b>${escapeHtml(item.name || item.symbol || "—")}</b><span>${escapeHtml(item.symbol || "—")}${kind === "position" ? ` · ${number(item.quantity)} 份` : ""}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">无</li>`;
-  const indexes = (preflight.preview?.indexes || []).length ? preflight.preview.indexes.map((item) => `<li><div><b>${escapeHtml(item.name || "—")}</b><span>${escapeHtml(item.provider || quote?.provider || "—")}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">尚无已保存指数快照</li>`;
+  const indexes = (preflight.preview?.indexes || []).length ? preflight.preview.indexes.map((item) => `<li><div><b>${escapeHtml(item.name || "—")}</b><span>${escapeHtml(providerLabel(item.provider || quote?.provider))}</span></div><div class="preflight-price"><b>${price(item)}</b>${change(item)}</div></li>`).join("") : `<li class="empty">尚无已保存指数快照</li>`;
   const detailsLabel = preflight.live_market_research ? "查看网页已保存行情（仅供界面参考）" : preflight.quotes_refreshed ? "查看刚刚获取、将用于分析的行情明细" : preflight.refresh_before_freeze ? "查看当前已保存行情（确认后会再更新）" : "查看本次分析使用的行情明细";
   const detailState = preflight.live_market_research ? " · 晨报会自行联网获取并记录来源" : preflight.quotes_refreshed ? " · 确认后不再重复抓取" : preflight.refresh_before_freeze ? " · 开始前会再次获取" : "";
-  const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(quote?.provider || "—")} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${detailState}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
+  const detail = `<details class="preflight-details"><summary>${detailsLabel}<span>展开</span></summary><div class="preflight-detail-note">来源：${escapeHtml(providerLabel(quote?.provider))} · 抓取时间：${escapeHtml(quote?.fetched_at || "—")}${detailState}</div><div class="preflight-detail-grid"><section><h3>大盘指数</h3><ul>${indexes}</ul></section><section><h3>真实持仓</h3><ul>${instruments(preflight.preview?.positions || [], "position")}</ul></section><section><h3>观察池</h3><ul>${instruments(preflight.preview?.watchlist || [], "watch")}</ul></section></div></details>`;
   const sessionNotice = analysisType === "intraday" && preflight.market_session?.notice ? `<p class="preflight-session-note">${escapeHtml(preflight.market_session.notice)}</p>` : "";
   return `<div class="preflight-grid"><div><span>真实持仓</span><b>${preflight.positions_count} 项</b></div><div><span>观察池</span><b>${preflight.watchlist_count} 项</b></div><div><span>行情处理</span><b>${refreshText}</b></div><div><span>分析服务</span><b>${preflight.codex_found ? "本机 Codex 已就绪" : "未检测到 Codex；分析会暂时停留在待处理"}</b></div></div>${sessionNotice}${detail}${notices ? `<ul class="preflight-notices">${notices}</ul>` : ""}`;
 }
@@ -702,14 +782,16 @@ async function refreshPreflightQuotes(payload) {
     if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
     showPreflight(payload, preflight);
   } catch (error) {
-    toast(`行情刷新失败：${error.message}`);
+    toast(userFacingError(error, "行情暂时无法刷新，请稍后重试"));
     if (button) { button.disabled = false; button.textContent = "刷新最新行情"; }
   }
 }
 
 async function loadAnalysisPreflight(payload, refreshQuotes) {
-  const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes }) });
+  const prepareResearchData = payload.analysis_type === "research" && !payload.research_bundle_id;
+  const preflight = await api("/api/analysis-preflight", { method: "POST", body: JSON.stringify({ ...payload, refresh_quotes: refreshQuotes, ...(prepareResearchData ? { prepare_research_data: true } : {}) }) });
   if (preflight.quotes_refreshed) payload.use_preflight_quotes = true;
+  if (prepareResearchData && preflight.research_data?.id) payload.research_bundle_id = preflight.research_data.id;
   showPreflight(payload, preflight);
 }
 
@@ -723,11 +805,11 @@ function showCloseReviewSessionChoice(payload, preflight) {
     updateAnalysisForm();
     const intradayPayload = { ...payload, analysis_type: "intraday", network_supplement: false };
     closeModal();
-    void loadAnalysisPreflight(intradayPayload, true).catch((error) => toast(error.message));
+    void loadAnalysisPreflight(intradayPayload, true).catch((error) => toast(userFacingError(error, "分析数据暂时无法准备，请稍后重试")));
   });
   $("#continue-close-review").addEventListener("click", () => {
     closeModal();
-    void loadAnalysisPreflight(payload, true).catch((error) => toast(error.message));
+    void loadAnalysisPreflight(payload, true).catch((error) => toast(userFacingError(error, "分析数据暂时无法准备，请稍后重试")));
   });
 }
 
@@ -739,14 +821,14 @@ function showIntradaySessionChoice(payload, preflight) {
   $("#continue-intraday").addEventListener("click", () => {
     payload.after_close_confirmed = true;
     closeModal();
-    void loadAnalysisPreflight(payload, true).catch((error) => toast(error.message));
+    void loadAnalysisPreflight(payload, true).catch((error) => toast(userFacingError(error, "分析数据暂时无法准备，请稍后重试")));
   });
   $("#switch-to-close-review").addEventListener("click", () => {
     $("#analysis-type").value = "close-review";
     updateAnalysisForm();
     const closeReviewPayload = { ...payload, analysis_type: "close-review", network_supplement: $("#close-review-network").checked, after_close_confirmed: false };
     closeModal();
-    void loadAnalysisPreflight(closeReviewPayload, true).catch((error) => toast(error.message));
+    void loadAnalysisPreflight(closeReviewPayload, true).catch((error) => toast(userFacingError(error, "分析数据暂时无法准备，请稍后重试")));
   });
 }
 
@@ -774,7 +856,7 @@ async function startAnalysis(event) {
     const refreshQuotes = isResearch || analysisType === "intraday" || analysisType === "close-review";
     if (refreshQuotes) { submit.disabled = true; $("#analysis-submit-label").textContent = isResearch ? "正在获取最新行情…" : analysisType === "intraday" ? "正在获取最新盘中行情…" : "正在获取最新收盘行情…"; }
     await loadAnalysisPreflight(payload, refreshQuotes);
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "分析数据暂时无法准备，请稍后重试")); }
   finally { submit.disabled = false; updateAnalysisForm(); }
 }
 
@@ -789,7 +871,7 @@ async function runAnalysis(payload) {
     toast(result.quote_refresh ? `已刷新 ${indexCount} 个大盘指数并保存本次数据，分析已排队` : "本次分析数据已准备好，分析已排队");
     renderLiveAnalyses();
     setTimeout(loadAll, 1200);
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "分析任务暂时无法创建，请稍后重试")); }
 }
 
 function renderLiveAnalyses() {
@@ -800,7 +882,7 @@ function renderLiveAnalyses() {
     root.querySelector("[data-open-history]")?.addEventListener("click", () => showView("history"));
     return;
   }
-  root.innerHTML = active.map((record) => `<button class="analysis-row" data-open-analysis="${escapeHtml(record.id)}"><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div class="analysis-copy"><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(record.status_detail || "等待执行")}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></button>`).join("");
+  root.innerHTML = active.map((record) => `<button class="analysis-row" data-open-analysis="${escapeHtml(record.id)}"><div class="analysis-meta">${marketLabel[record.market] || record.market}<br />${escapeHtml(record.created_at || "")}</div><div class="analysis-copy"><div class="analysis-title">${escapeHtml(analysisTitle(record))}</div><div class="analysis-note">${escapeHtml(analysisStatusDetail(record))}</div></div><span class="status-badge ${escapeHtml(record.status)}">${statusLabel[record.status] || record.status}</span></button>`).join("");
   root.querySelectorAll("[data-open-analysis]").forEach((button) => button.addEventListener("click", () => {
     state.selectedAnalysis = button.dataset.openAnalysis;
     showView("history");
@@ -836,21 +918,41 @@ function renderHistory() {
   }
 }
 
+async function loadReportPreview(iframe, analysisId) {
+  if (!iframe) return;
+  try {
+    const authHeaders = window.InvestmentAuth ? await window.InvestmentAuth.authHeaders() : {};
+    const response = await fetch(`/reports/${encodeURIComponent(analysisId)}?embed=1`, { headers: authHeaders });
+    if (response.status === 401) {
+      window.InvestmentAuth?.handleUnauthorized();
+      throw new Error("登录状态已失效，请重新登录");
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || "报告加载失败");
+    }
+    iframe.srcdoc = await response.text();
+  } catch (error) {
+    const message = userFacingError(error, "报告暂时无法打开，请稍后重试。");
+    iframe.srcdoc = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>body{margin:0;padding:28px;background:#f7f3ea;color:#8b3a24;font:14px/1.7 ui-monospace,monospace}</style><p>${escapeHtml(message)}</p></html>`;
+  }
+}
+
 async function showAnalysis(id) {
   try {
     state.selectedAnalysis = id;
     const data = await api(`/api/analyses/${encodeURIComponent(id)}`);
     const record = data.record;
-    const openFile = data.has_archived_report ? `<a class="open-file" href="/reports/${encodeURIComponent(record.id)}" target="_blank" rel="noopener">打开报告 ↗</a>` : "";
+    const openFile = data.has_archived_report ? `<button class="open-file" data-open-report="${escapeHtml(record.id)}">打开报告 ↗</button>` : "";
     const execution = data.execution || {};
     const resultMeta = data.result_meta || {};
     const researchData = data.research_data || {};
     const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : record.status === "running" ? "尚未完成" : "未记录（旧任务）";
     const logLabels = { "context.json": "本次使用的数据", "prompt.md": "分析说明", "execution.json": "执行摘要", "result-meta.json": "结果记录", "research-sources.md": "来源记录", "summary.md": "执行摘要（简版）", "codex-events.jsonl": "过程记录", "stdout.log": "输出记录", "stderr.log": "错误记录" };
-    const logLinks = (data.logs || []).map((name) => `<a href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
+    const logLinks = (data.logs || []).map((name) => `<a class="log-link-button" href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
     const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
     const sources = resultMeta.research_sources || researchData.sources || {};
-    const sourceSummary = Object.entries(sources).map(([key, item]) => `<span>${escapeHtml(key)}：${escapeHtml(item.status || "missing")}${item.provider ? ` · ${escapeHtml(item.provider)}` : ""}</span>`).join("");
+    const sourceSummary = Object.entries(sources).map(([key, item]) => `<span>${escapeHtml(key)}：${escapeHtml(sourceStatusLabel(item.status))}${item.provider ? ` · ${escapeHtml(providerLabel(item.provider))}` : ""}</span>`).join("");
     const errorSummary = resultMeta.error_summary || record.error_summary || {};
     const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
     const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>分析过程 <span>${escapeHtml(executionStatusLabel[execution.status] || "状态未知")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">这条记录没有保存分析过程日志。</p>`;
@@ -858,14 +960,18 @@ async function showAnalysis(id) {
     const recoveryAction = record.status === "queued" ? `<button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button>` : data.report_is_summary ? `<button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button>` : ["failed", "blocked"].includes(record.status) ? `<button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用原始数据重试"}</button>` : "";
     const deleteAction = ["completed", "failed", "blocked", "cancelled"].includes(record.status) ? `<button class="danger-button" data-delete-analysis="${escapeHtml(record.id)}">删除本条记录</button>` : "";
     const taskActions = recoveryAction || deleteAction ? `<div class="task-actions">${recoveryAction}${deleteAction}</div>` : "";
-    const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告" src="/reports/${encodeURIComponent(record.id)}?embed=1"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
+    const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
     $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${escapeHtml(analysisKicker(record))}</p><h2>${escapeHtml(record.target || analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${recoveryNotice}${taskActions}${executionPanel}${content}`;
+    if (data.has_archived_report && !data.report_is_summary) loadReportPreview($(".report-preview"), record.id);
+    $("[data-open-report]")?.addEventListener("click", () => {
+      window.open(`/reports/${encodeURIComponent(record.id)}`, "_blank", "noopener");
+    });
     $("[data-cancel-analysis]")?.addEventListener("click", () => cancelAnalysis(record.id));
     $("[data-retry-analysis]")?.addEventListener("click", () => retryAnalysis(record.id));
     $("[data-regenerate-analysis]")?.addEventListener("click", () => regenerateAnalysis(record.id));
     $("[data-delete-analysis]")?.addEventListener("click", () => deleteAnalysis(record.id));
     renderHistory();
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "分析详情暂时无法读取，请稍后重试")); }
 }
 
 async function cancelAnalysis(id) {
@@ -874,7 +980,7 @@ async function cancelAnalysis(id) {
     toast("任务已取消；本次使用的数据仍保留在本机");
     await loadAll();
     await showAnalysis(id);
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "任务暂时无法取消，请稍后重试")); }
 }
 
 async function retryAnalysis(id) {
@@ -883,7 +989,7 @@ async function retryAnalysis(id) {
     toast("已使用原始数据创建一次安全重试");
     await loadAll();
     await showAnalysis(result.record.id);
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "任务暂时无法重试，请稍后再试")); }
 }
 
 async function regenerateAnalysis(id) {
@@ -892,7 +998,7 @@ async function regenerateAnalysis(id) {
     toast("已使用原始数据创建完整报告重生成任务");
     await loadAll();
     await showAnalysis(result.record.id);
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(userFacingError(error, "完整报告暂时无法重新生成，请稍后再试")); }
 }
 
 async function deleteAnalysis(id) {
@@ -909,7 +1015,7 @@ async function deleteAnalysis(id) {
     toast("分析记录及相关文件已删除");
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "删除本条记录"; }
-    toast(error.message);
+    toast(userFacingError(error, "分析记录暂时无法删除，请稍后重试"));
   }
 }
 
@@ -990,7 +1096,7 @@ function renderInstrumentProfile() {
     ? `<button class="primary-button" id="start-instrument-research">${profile ? stale ? "更新研究（缓存已过期）" : "更新完整研究" : "生成完整研究"} →</button>`
     : `<span class="profile-action-note">ETF 暂不生成股票雷达；可在“手动分析”中做普通研究。</span>`;
   const identity = `<div class="instrument-identity"><button class="quiet-button" id="back-to-portfolio">← 返回组合</button><p class="kicker">INSTRUMENT DOSSIER · ${escapeHtml(instrument.key || "—")}</p><div class="instrument-title-row"><div><h1>${escapeHtml(instrument.name || instrument.symbol || "标的档案")}</h1><p><code>${escapeHtml(instrument.symbol || "—")}</code><span class="instrument-status ${escapeHtml(instrument.status || "")}">${escapeHtml(instrumentStatusLabel(instrument.status))}</span></p></div><div class="instrument-actions"><button class="outline-button" id="refresh-instrument-quote">刷新行情 ↻</button>${reportAction}${researchAction}</div></div></div>`;
-  const priceCard = `<section class="instrument-quote-card"><div><p class="kicker">LATEST SAVED QUOTE</p><b>${hasPrice ? `${currency}${quoteNumber(quote.close, 3)}` : "暂无行情"}</b><em class="${change > 0 ? "up" : change < 0 ? "down" : "flat"}">${Number.isFinite(change) ? signedPercent(change) : "—"}</em></div><p>来源：${escapeHtml(quote.provider || "未记录")}<br />时间：${escapeHtml(quote.as_of || "未刷新")}</p></section>`;
+  const priceCard = `<section class="instrument-quote-card"><div><p class="kicker">LATEST SAVED QUOTE</p><b>${hasPrice ? `${currency}${quoteNumber(quote.close, 3)}` : "暂无行情"}</b><em class="${change > 0 ? "up" : change < 0 ? "down" : "flat"}">${Number.isFinite(change) ? signedPercent(change) : "—"}</em></div><p>来源：${escapeHtml(providerLabel(quote.provider))}<br />时间：${escapeHtml(quote.as_of || "未刷新")}</p></section>`;
   const holding = data.position
     ? `<section class="dossier-fact"><p class="kicker">POSITION FACT</p><h2>真实持仓</h2><dl><div><dt>数量</dt><dd>${quoteNumber(data.position.quantity, 4)}</dd></div><div><dt>成本</dt><dd>${currency}${quoteNumber(data.position.cost, 3)}</dd></div><div><dt>市值</dt><dd>${currency}${quoteNumber(data.position.market_value, 2)}</dd></div></dl></section>`
     : `<section class="dossier-fact watch"><p class="kicker">WATCH CONDITIONS</p><h2>观察条件</h2><dl><div><dt>观察池研究假设</dt><dd>${escapeHtml(data.watch?.thesis || "未填写")}</dd></div><div><dt>首笔条件</dt><dd>${escapeHtml(data.watch?.entry_condition || "未填写")}</dd></div><div><dt>暂停条件</dt><dd>${escapeHtml(data.watch?.pause_condition || "未填写")}</dd></div></dl></section>`;
@@ -1002,7 +1108,7 @@ function renderInstrumentProfile() {
   const analyses = data.analyses || [];
   const analysisRows = analyses.length ? analyses.map((item) => {
     const mode = item.analysis_type === "research" ? userVisibleAnalysisLabel(item) : "";
-    const detail = item.status_detail || "未记录任务摘要；可打开报告查看详情。";
+    const detail = analysisStatusDetail(item);
     return `<article class="instrument-analysis-row" data-analysis-history-type="${escapeHtml(item.analysis_type || "other")}" data-analysis-history-association="${escapeHtml(item.association || "unknown")}"><button data-open-instrument-analysis="${escapeHtml(item.id)}"><div class="analysis-history-row-top"><span class="association-badge ${escapeHtml(item.association || "unknown")}">${escapeHtml(item.association_label || "关联任务")}</span><span class="analysis-history-time">${escapeHtml(item.created_at || "—")}</span></div><b>${escapeHtml(mode || analysisLabel[item.analysis_type] || item.analysis_type || "分析")}</b><span class="analysis-history-meta">${escapeHtml(statusLabel[item.status] || item.status || "—")}</span><small>${escapeHtml(detail)}</small></button>${item.has_archived_report ? `<a href="/reports/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">报告 ↗</a>` : ""}</article>`;
   }).join("") : `<p class="empty-state compact">尚无关联分析任务。后续研究、晨报或复盘使用该标的时会自动出现在这里。</p>`;
   const analysisHistory = `<section class="instrument-analysis-history"><div class="instrument-analysis-heading"><div><p class="kicker">ANALYSIS HISTORY</p><h2>分析历史</h2><p>按当时使用的数据关联；“目标研究”是直接研究该标的，“报告中提到”来自报告内容索引。</p></div><strong id="instrument-analysis-history-count">${analyses.length} 条</strong></div>${analyses.length ? `<div class="instrument-analysis-filters"><label>类型<select id="instrument-analysis-type-filter"><option value="all">全部类型</option><option value="research">个股研究</option><option value="morning">晨报</option><option value="intraday">盘中分析</option><option value="close-review">收盘复盘</option></select></label><label>关联方式<select id="instrument-analysis-association-filter"><option value="all">全部关联</option><option value="target">目标研究</option><option value="insight">报告中提到</option><option value="position">当时的持仓</option><option value="watchlist">当时的观察池</option></select></label></div><div class="instrument-analysis-timeline">${analysisRows}</div><p id="instrument-analysis-history-empty" class="empty-state compact" hidden>没有符合当前筛选条件的关联分析。</p>` : analysisRows}</section>`;
@@ -1049,7 +1155,7 @@ async function openInstrument(market, symbol) {
     state.instrument = await api(`/api/instruments/${encodeURIComponent(market)}/${encodeURIComponent(normalized)}`);
     renderInstrumentProfile();
   } catch (error) {
-    $("#instrument-profile").innerHTML = `<p class="empty-state">无法打开档案：${escapeHtml(error.message)}</p>`;
+    $("#instrument-profile").innerHTML = `<p class="empty-state">标的档案暂时无法打开，请稍后重试。</p>`;
   }
 }
 
@@ -1076,7 +1182,7 @@ async function startInstrumentResearch() {
     if (result.record?.id) state.selectedAnalysis = result.record.id;
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "生成完整研究 →"; }
-    toast(error.message);
+    toast(userFacingError(error, "标的研究任务暂时无法创建，请稍后重试"));
   }
 }
 
@@ -1104,7 +1210,7 @@ async function createDisciplineDraft(instrument, generatorPreferences) {
     if (result.record?.id) state.selectedAnalysis = result.record.id;
   } catch (error) {
     if (submit) { submit.disabled = false; submit.textContent = "生成候选行动卡 →"; }
-    toast(error.message);
+    toast(userFacingError(error, "交易纪律暂时无法生成，请稍后重试"));
   }
 }
 
@@ -1122,7 +1228,131 @@ async function applyDisciplineDraft(analysisId) {
     await openInstrument(instrument.market, instrument.symbol);
   } catch (error) {
     if (button) { button.disabled = false; button.textContent = "采用这份草案"; }
-    toast(error.message);
+    toast(userFacingError(error, "候选纪律暂时无法采用，请稍后重试"));
+  }
+}
+
+function renderAuthIdentity() {
+  const root = $("#auth-identity");
+  const nav = $("#nav-settings");
+  if (!root) return;
+  const user = window.InvestmentAuth?.currentUser?.();
+  if (!window.InvestmentAuth?.isRequired?.() || !user) {
+    root.hidden = true;
+    root.innerHTML = "";
+    if (nav) nav.hidden = true;
+    return;
+  }
+  if (nav) nav.hidden = false;
+  const name = user.name || user.email || "已登录用户";
+  const avatar = user.picture ? `<img src="${escapeHtml(user.picture)}" alt="" referrerpolicy="no-referrer" />` : "";
+  root.innerHTML = `${avatar}<b title="${escapeHtml(user.email || name)}">${escapeHtml(name)}</b><button class="auth-sign-out" type="button">退出登录</button>`;
+  root.hidden = false;
+  root.querySelector(".auth-sign-out")?.addEventListener("click", async () => {
+    try { await window.InvestmentAuth.signOut(); } catch (error) { toast(userFacingError(error, "退出登录未完成，请稍后重试")); }
+  });
+}
+
+function renderCredentialState(credentials) {
+  const badge = $("#credential-state");
+  const endpoint = $("#credential-endpoint");
+  const modelSelect = $("#model-select");
+  if (!badge) return;
+  const configured = Boolean(credentials?.configured);
+  badge.textContent = configured ? "已配置模型密钥" : "尚未配置";
+  badge.className = `credential-state ${configured ? "configured" : "missing"}`;
+  if (endpoint) endpoint.textContent = credentials?.model_base_url || window.InvestmentAuth?.modelBaseUrl?.() || "—";
+  if (modelSelect && credentials?.model) modelSelect.value = credentials.model;
+}
+
+async function loadSession() {
+  if (!window.InvestmentAuth?.isRequired?.()) return;
+  try {
+    state.auth = await api("/api/auth/session");
+    renderCredentialState(state.auth.credentials);
+    ensureCredentialGate();
+  } catch (error) {
+    toast("无法读取账号信息，请稍后重试");
+  }
+}
+
+function ensureCredentialGate() {
+  const configured = Boolean(state.auth?.credentials?.configured);
+  const existing = document.getElementById("credential-gate-backdrop");
+  if (configured) {
+    if (existing) existing.remove();
+    return;
+  }
+  if (existing) return;
+  const backdrop = document.createElement("div");
+  backdrop.id = "credential-gate-backdrop";
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `<section class="modal-card" role="dialog" aria-modal="true">
+    <h2>首次使用，请先配置模型密钥</h2>
+    <p>模型密钥加密保存在你的个人工作区，只在执行分析时注入进程，不会返回浏览器。未配置密钥时无法发起任何分析。</p>
+    <div class="credential-form">
+      <input id="credential-gate-input" type="password" autocomplete="off" placeholder="粘贴你的模型 API Key" />
+      <button class="primary-button" id="credential-gate-save" type="button">保存并开始使用</button>
+    </div>
+    <small>密钥不写入报告、日志与 Git；保存后仅显示尾号。后续可在「密钥」页修改或清除。</small>
+  </section>`;
+  document.body.appendChild(backdrop);
+  const input = backdrop.querySelector("#credential-gate-input");
+  const button = backdrop.querySelector("#credential-gate-save");
+  const submit = async () => {
+    const value = input.value.trim();
+    if (!value) { toast("请先填写模型 API Key"); return; }
+    button.disabled = true;
+    try {
+      const result = await api("/api/auth/credentials", { method: "POST", body: JSON.stringify({ model_api_key: value }) });
+      state.auth = state.auth || {};
+      state.auth.credentials = { configured: result.configured, model_base_url: result.model_base_url };
+      renderCredentialState(state.auth.credentials);
+      backdrop.remove();
+      toast(`模型密钥已保存（${result.hint}）`);
+    } catch (error) {
+      toast(userFacingError(error, "模型密钥暂时无法保存，请稍后重试"));
+    } finally {
+      button.disabled = false;
+    }
+  };
+  button.addEventListener("click", submit);
+  input.addEventListener("keydown", (event) => { if (event.key === "Enter") submit(); });
+}
+
+async function submitCredential(apiKey) {
+  const save = $("#credential-save");
+  const clear = $("#credential-clear");
+  [save, clear].forEach((button) => { if (button) button.disabled = true; });
+  try {
+    const payload = { model_api_key: apiKey };
+    const modelSelect = $("#model-select");
+    if (modelSelect && apiKey !== null) payload.model = modelSelect.value;
+    const result = await api("/api/auth/credentials", { method: "POST", body: JSON.stringify(payload) });
+    $("#credential-input").value = "";
+    state.auth = state.auth || {};
+    state.auth.credentials = { configured: result.configured, model_base_url: result.model_base_url, model: result.model };
+    renderCredentialState(state.auth.credentials);
+    ensureCredentialGate();
+    toast(result.configured ? `模型密钥已保存（${result.hint}）` : "模型密钥已清除");
+  } catch (error) {
+    toast(userFacingError(error, "模型密钥暂时无法保存，请稍后重试"));
+  } finally {
+    [save, clear].forEach((button) => { if (button) button.disabled = false; });
+  }
+}
+
+async function submitModelSelection() {
+  const modelSelect = $("#model-select");
+  if (!modelSelect) return;
+  try {
+    const result = await api("/api/auth/credentials", { method: "POST", body: JSON.stringify({ model: modelSelect.value }) });
+    state.auth = state.auth || {};
+    state.auth.credentials = { ...state.auth.credentials, model: result.model };
+    renderCredentialState(state.auth.credentials);
+    toast(`已切换到 ${result.model}`);
+  } catch (error) {
+    toast(userFacingError(error, "模型切换暂时无法保存，请稍后重试"));
   }
 }
 
@@ -1130,7 +1360,7 @@ async function loadAll() {
   try {
     [state.health, state.dashboard, { items: state.analyses }] = await Promise.all([api("/api/health"), api("/api/dashboard"), api("/api/analyses")]);
     renderStatus(); renderOverview(); renderLiveAnalyses(); renderHistory();
-  } catch (error) { toast(`无法连接本机服务：${error.message}`); }
+  } catch (error) { toast("无法连接本机服务，请确认服务已启动后刷新页面"); }
 }
 
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
@@ -1152,7 +1382,37 @@ $("#refresh-all").addEventListener("click", refreshGlobalControl);
   renderHistory();
 }));
 document.querySelectorAll("[data-quick]").forEach((button) => button.addEventListener("click", () => { const [market, type] = button.dataset.quick.split(":"); $("#analysis-market").value = market; $("#analysis-type").value = type; updateAnalysisForm(); showView("studio"); }));
-updateAnalysisForm();
-updateGlobalRefreshControl();
-loadAll();
-setInterval(() => { if (["studio", "history"].some((view) => $(`#view-${view}`).classList.contains("active"))) loadAll(); }, 10000);
+$("#credential-save")?.addEventListener("click", () => {
+  const value = $("#credential-input").value.trim();
+  if (!value) { toast("请先填写模型 API Key"); return; }
+  submitCredential(value);
+});
+$("#credential-clear")?.addEventListener("click", () => submitCredential(null));
+$("#model-select")?.addEventListener("change", submitModelSelection);
+
+let booted = false;
+
+async function boot() {
+  const reportMatch = window.location.hash.match(/^#report=([^&]+)$/);
+  if (reportMatch) {
+    // 兜底入口：未登录访问 /reports/<id> 时服务端 302 跳到 /#report=<id>。
+    // 登录后这里直接导航到 /reports/<id>，由服务端渲染完整报告 HTML，避免 SPA loading。
+    window.location.replace(`/reports/${decodeURIComponent(reportMatch[1])}`);
+    return;
+  }
+  renderAuthIdentity();
+  if (!booted) {
+    booted = true;
+    updateAnalysisForm();
+    updateGlobalRefreshControl();
+    setInterval(() => { if (["studio", "history"].some((view) => $(`#view-${view}`).classList.contains("active"))) loadAll(); }, 10000);
+  }
+  await loadSession();
+  await loadAll();
+}
+
+if (window.InvestmentAuth) {
+  window.InvestmentAuth.start(boot);
+} else {
+  boot();
+}

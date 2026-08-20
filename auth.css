@@ -1,0 +1,36 @@
+/* Investment OS · 登录门厅：与工作台同一套纸感语言，但只保留一件事——确认你是谁。 */
+.auth-gate{position:fixed;inset:0;z-index:30;display:grid;place-items:center;padding:24px;background:var(--paper);overflow:auto}
+.auth-gate:before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.25;background-image:radial-gradient(rgba(16,35,31,.14) .55px,transparent .7px);background-size:7px 7px}
+.auth-card{position:relative;width:min(520px,100%);border:1px solid var(--ink);background:var(--paper-strong);box-shadow:9px 11px 0 var(--ink);padding:clamp(28px,5vw,46px)}
+.auth-card:after{content:"";position:absolute;right:-34px;bottom:-46px;width:128px;height:128px;border-radius:50%;background:var(--lime);opacity:.5;z-index:-1}
+.auth-card h1{margin:0 0 18px;font:700 clamp(30px,5vw,44px)/1.12 var(--serif);letter-spacing:-.075em}
+.auth-card h1 em{font-style:normal;color:var(--orange)}
+.auth-message{margin:0 0 22px;min-height:38px;color:var(--muted);font-size:13px;line-height:1.7}
+.auth-message.error{border-left:3px solid var(--orange);padding-left:11px;color:#a63a1b}
+.google-sign-in{width:100%;display:flex;align-items:center;justify-content:center;gap:11px;border:1px solid var(--ink);background:var(--ink);color:var(--lime);padding:14px 18px;font:700 15px var(--sans);cursor:pointer;transition:.18s}
+.google-sign-in:hover:not(:disabled){background:#284039}
+.google-sign-in:disabled{cursor:not-allowed;opacity:.45}
+.google-sign-in>span{display:grid;place-items:center;width:24px;height:24px;background:var(--lime);color:var(--ink);font:700 15px var(--mono)}
+.auth-note{margin:20px 0 0;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font:10px/1.75 var(--mono);letter-spacing:.02em}
+.auth-identity{display:flex;align-items:center;gap:9px;min-width:0}
+.auth-identity img{width:26px;height:26px;border:1px solid var(--line);object-fit:cover}
+.auth-identity b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px;font:600 13px var(--serif)}
+.auth-sign-out{border:0;border-bottom:1px solid var(--muted);background:none;padding:0 0 2px;color:var(--muted);font:10px var(--mono);cursor:pointer}
+.auth-sign-out:hover{border-color:var(--orange);color:var(--orange)}
+/* 模型密钥卡：密钥只进不出，界面上永远只显示尾号。 */
+.credential-card{border:1px solid var(--ink);background:var(--paper-strong);padding:22px;margin-top:18px}
+.credential-card h2{margin:0;font:700 24px var(--serif);letter-spacing:-.055em}
+.credential-card>p{margin:11px 0 16px;color:var(--muted);font-size:12px;line-height:1.7}
+.credential-state{display:inline-block;border:1px solid var(--line);padding:4px 7px;font:10px var(--mono);color:var(--muted)}
+.credential-state.configured{border-color:#9cba27;color:#557000}
+.credential-state.missing{border-color:#e4a28c;color:#a23e1c}
+.credential-endpoint{display:grid;gap:5px;padding:11px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);color:var(--muted);font-size:11px}
+.credential-endpoint code{color:var(--ink);font:11px var(--mono);word-break:break-all}
+.credential-model{display:flex;align-items:center;gap:9px;margin-top:14px;font-size:12px;color:var(--muted)}
+.credential-model select{border:1px solid var(--line);background:#fffdf8;padding:8px 10px;color:var(--ink);font:12px var(--mono)}
+.credential-model select:focus{outline:0;border-color:var(--orange)}
+.credential-form{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:9px;margin-top:16px}
+.credential-form input{min-width:0;border:1px solid var(--line);background:#fffdf8;padding:10px;color:var(--ink);font:12px var(--mono)}
+.credential-form input:focus{outline:0;border-color:var(--orange)}
+.credential-card small{display:block;margin-top:12px;color:var(--muted);font:10px/1.6 var(--mono)}
+@media(max-width:620px){.auth-card{box-shadow:5px 7px 0 var(--ink)}.credential-form{grid-template-columns:1fr}.credential-form button{width:100%}.auth-identity b{max-width:96px}}

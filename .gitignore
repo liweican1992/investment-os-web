@@ -7,3 +7,17 @@ dist/
 .installation/
 # Personal migration seed; runtime data belongs in the external workspace.
 data.json
+# Credentials must never enter version control.
+secrets/
+.secrets/
+*.service-account.json
+firebase-adminsdk-*.json
+firebase-adminsdk.json
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+# Local handoff and internal operations notes may contain environment details.
+docs/HANDOFF.md
+ops-request*.md

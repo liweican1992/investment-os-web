@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 from html import escape
 import ipaddress
 import json
@@ -23,6 +24,7 @@ import subprocess
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +34,19 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from auth import (
+    AuthenticatedUser,
+    AuthenticationError,
+    AuthorizationError,
+    CredentialVault,
+    FirebaseAuthenticator,
+    SecretStorageError,
+    SessionCookieStore,
+    SessionEntry,
+    SESSION_COOKIE_NAME,
+    UserWorkspaceRegistry,
+)
+
 
 APP_ROOT = Path(__file__).resolve().parent
 SEED_FILE = APP_ROOT / "data.json"
@@ -39,7 +54,17 @@ PUBLIC_ASSETS = {
     "/": (APP_ROOT / "index.html", "text/html; charset=utf-8"),
     "/index.html": (APP_ROOT / "index.html", "text/html; charset=utf-8"),
     "/app.js": (APP_ROOT / "app.js", "text/javascript; charset=utf-8"),
+    "/auth-client.js": (APP_ROOT / "auth-client.js", "text/javascript; charset=utf-8"),
+    "/vendor/firebase/firebase-app-compat.js": (
+        APP_ROOT / "vendor" / "firebase" / "firebase-app-compat.js",
+        "text/javascript; charset=utf-8",
+    ),
+    "/vendor/firebase/firebase-auth-compat.js": (
+        APP_ROOT / "vendor" / "firebase" / "firebase-auth-compat.js",
+        "text/javascript; charset=utf-8",
+    ),
     "/styles.css": (APP_ROOT / "styles.css", "text/css; charset=utf-8"),
+    "/auth.css": (APP_ROOT / "auth.css", "text/css; charset=utf-8"),
     "/macro-context.css": (APP_ROOT / "macro-context.css", "text/css; charset=utf-8"),
     "/report-links.css": (APP_ROOT / "report-links.css", "text/css; charset=utf-8"),
     "/market-snapshot.css": (APP_ROOT / "market-snapshot.css", "text/css; charset=utf-8"),
@@ -74,6 +99,19 @@ class PayloadTooLargeError(ValueError):
     """Raised before reading a body whose declared size exceeds the limit."""
 
 
+COMPANY_MODEL_BASE_URL = "https://newapi.inner.youdao.com/v1"
+COMPANY_MODEL_API_KEY_ENV = "COMPANY_API_KEY"
+AVAILABLE_MODELS = ["gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra"]
+DEFAULT_MODEL = "gpt-5.6-terra"
+# Set once at startup when per-user credentials are enabled.  The analysis
+# worker runs outside the request context, so it resolves each user's key from
+# the workspace it was handed rather than from the HTTP handler.
+CREDENTIAL_VAULT: CredentialVault | None = None
+# Endpoints a signed-out browser is still allowed to reach.  Everything else
+# requires a verified Firebase ID token once authentication is configured.
+PUBLIC_API_PATHS = {"/api/auth/config", "/api/auth/session"}
+
+
 WRITE_LOCK = threading.RLock()
 ANALYSIS_QUEUE: queue.Queue[tuple[dict[str, Path], Path]] = queue.Queue()
 ANALYSIS_WORKER_STARTED = False
@@ -98,11 +136,26 @@ MACRO_INDICATOR_SPECS = {
     "wti": {"label": "WTI 原油", "group": "cross-market", "unit": "美元/桶"},
 }
 MACRO_MARKET_QUOTE_SPECS = {
-    "vix": {"symbol": "^VIX", "endpoint": "/api/v1/index/price/historical"},
-    "dxy": {"symbol": "DX-Y.NYB", "endpoint": "/api/v1/index/price/historical"},
-    "cny": {"symbol": "CNY=X", "endpoint": "/api/v1/currency/price/historical"},
-    "gold": {"symbol": "GC=F", "endpoint": "/api/v1/commodity/price/historical"},
-    "wti": {"symbol": "CL=F", "endpoint": "/api/v1/commodity/price/historical"},
+    "dxy": {
+        "endpoint": "/api/v1/index/price/historical",
+        "symbol": "DX-Y.NYB",
+    },
+}
+TENCENT_US_INDEX_SPECS = {
+    "^GSPC": "usINX",
+    "^IXIC": "usIXIC",
+    "^DJI": "usDJI",
+    "^RUT": "usRUT",
+}
+TENCENT_FUTURES_SPECS = {"gold": "hf_GC", "wti": "hf_CL"}
+CBOE_VIX_HISTORY_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+DXY_COMPONENT_WEIGHTS = {
+    "EUR": 0.576,
+    "JPY": 0.136,
+    "GBP": 0.119,
+    "CAD": 0.091,
+    "SEK": 0.042,
+    "CHF": 0.036,
 }
 MACRO_TREASURY_COLUMNS = {
     "us2y": "EMG00001306",
@@ -352,6 +405,181 @@ def parse_eastmoney_treasury_yield(payload: dict[str, Any]) -> dict[str, dict[st
     return parsed
 
 
+def _quote_from_close_pair(close: Any, previous_close: Any, as_of: Any, *, provider: str, name: Any = None, change_basis: str) -> dict[str, Any]:
+    latest = _macro_number(close)
+    previous = _macro_number(previous_close)
+    if latest is None or latest <= 0 or previous is None or previous <= 0:
+        raise ValueError("价格字段或相邻有效收盘不完整")
+    quote = {
+        "close": latest,
+        "previous_close": previous,
+        "change_pct": round((latest / previous - 1) * 100, 2),
+        "change_basis": change_basis,
+        "as_of": _macro_date(as_of),
+        "provider": provider,
+    }
+    if name:
+        quote["name"] = str(name)
+    return quote
+
+
+def tencent_request(symbols: list[str]) -> str:
+    request = Request(
+        "https://qt.gtimg.cn/q=" + ",".join(symbols),
+        headers={"Referer": "https://gu.qq.com/", "User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    raw = urlopen(request, timeout=10).read()
+    try:
+        return raw.decode("gbk")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _tencent_quote_fields(payload: str, symbol: str) -> list[str]:
+    match = re.search(rf'v_{re.escape(symbol)}="([^"]*)"', payload)
+    if not match:
+        raise ValueError(f"腾讯财经未返回 {symbol} 行情")
+    fields = match.group(1).split("~")
+    if len(fields) < 5:
+        raise ValueError("腾讯财经行情字段不完整")
+    return fields
+
+
+def tencent_us_index_quote(tencent_symbol: str) -> dict[str, Any]:
+    fields = _tencent_quote_fields(tencent_request([tencent_symbol]), tencent_symbol)
+    return _quote_from_close_pair(
+        fields[3], fields[4], fields[30] if len(fields) > 30 else None,
+        provider="tencent-finance", name=fields[1] if len(fields) > 1 else tencent_symbol,
+        change_basis="tencent-previous-close",
+    )
+
+
+def tencent_us_equity_quote(symbol: str) -> dict[str, Any]:
+    tencent_symbol = f"us{symbol}"
+    fields = _tencent_quote_fields(tencent_request([tencent_symbol]), tencent_symbol)
+    return _quote_from_close_pair(
+        fields[3], fields[4], fields[30] if len(fields) > 30 else None,
+        provider="tencent-finance", name=fields[1] if len(fields) > 1 else symbol,
+        change_basis="tencent-previous-close",
+    )
+
+
+def tencent_futures_quote(tencent_symbol: str) -> dict[str, Any]:
+    payload = tencent_request([tencent_symbol])
+    match = re.search(rf'v_{re.escape(tencent_symbol)}="([^"]*)"', payload)
+    if not match:
+        raise ValueError(f"腾讯期货未返回 {tencent_symbol} 行情")
+    fields = match.group(1).split(",")
+    if len(fields) < 13:
+        raise ValueError("腾讯期货行情字段不完整")
+    return _quote_from_close_pair(
+        fields[0], fields[7], fields[12], provider="tencent-futures",
+        name=fields[13] if len(fields) > 13 else tencent_symbol,
+        change_basis="tencent-futures-previous-settlement",
+    )
+
+
+def parse_cboe_vix_history_csv(payload: str) -> dict[str, Any]:
+    points: list[tuple[datetime, float]] = []
+    for row in csv.DictReader(payload.splitlines()):
+        raw_date = str(row.get("DATE") or "").strip()
+        try:
+            date = datetime.strptime(raw_date, "%Y-%m-%d")
+        except ValueError:
+            try:
+                date = datetime.strptime(raw_date, "%m/%d/%Y")
+            except ValueError:
+                continue
+        close = _macro_number(row.get("CLOSE"))
+        if close is not None and close > 0:
+            points.append((date, close))
+    points.sort(key=lambda point: point[0])
+    if len(points) < 2:
+        raise ValueError("Cboe VIX CSV 缺少两条有效收盘记录")
+    previous_date, previous_close = points[-2]
+    latest_date, latest_close = points[-1]
+    return _quote_from_close_pair(
+        latest_close,
+        previous_close,
+        latest_date.strftime("%Y-%m-%d"),
+        provider="cboe",
+        change_basis="cboe-adjacent-daily-closes",
+    )
+
+
+def fetch_cboe_vix_quote() -> dict[str, Any]:
+    request = Request(CBOE_VIX_HISTORY_URL, headers={"Accept": "text/csv", "User-Agent": "Investment OS; local research"})
+    return parse_cboe_vix_history_csv(urlopen(request, timeout=12).read().decode("utf-8-sig"))
+
+
+def parse_frankfurter_usd_cny(payload: dict[str, Any]) -> dict[str, Any]:
+    series = payload.get("rates") if isinstance(payload, dict) else None
+    points: list[tuple[str, float]] = []
+    if isinstance(series, dict):
+        for date, rates in series.items():
+            value = _macro_number(rates.get("CNY") if isinstance(rates, dict) else None)
+            normalized_date = _macro_date(date)
+            if normalized_date and value is not None and value > 0:
+                points.append((normalized_date, value))
+    points.sort()
+    if len(points) < 2:
+        raise ValueError("Frankfurter 未返回两条有效 USD/CNY 汇率")
+    return _quote_from_close_pair(points[-1][1], points[-2][1], points[-1][0], provider="frankfurter", change_basis="frankfurter-adjacent-business-days")
+
+
+def fetch_frankfurter_usd_cny_quote() -> dict[str, Any]:
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=10)
+    query = urlencode({"base": "USD", "symbols": "CNY"})
+    request = Request(
+        f"https://api.frankfurter.dev/v1/{start.isoformat()}..{end.isoformat()}?{query}",
+        headers={"Accept": "application/json", "User-Agent": "Investment OS; local research"},
+    )
+    return parse_frankfurter_usd_cny(json.loads(urlopen(request, timeout=12).read().decode("utf-8")))
+
+
+def parse_frankfurter_dxy(payload: dict[str, Any]) -> dict[str, Any]:
+    series = payload.get("rates") if isinstance(payload, dict) else None
+    points: list[tuple[str, float]] = []
+    if isinstance(series, dict):
+        for date, rates in series.items():
+            normalized_date = _macro_date(date)
+            if not normalized_date or not isinstance(rates, dict):
+                continue
+            values = {currency: _macro_number(rates.get(currency)) for currency in DXY_COMPONENT_WEIGHTS}
+            if any(value is None or value <= 0 for value in values.values()):
+                continue
+            dxy = 50.14348112
+            dxy *= values["EUR"] ** DXY_COMPONENT_WEIGHTS["EUR"]
+            dxy *= values["JPY"] ** DXY_COMPONENT_WEIGHTS["JPY"]
+            dxy *= values["GBP"] ** DXY_COMPONENT_WEIGHTS["GBP"]
+            dxy *= values["CAD"] ** DXY_COMPONENT_WEIGHTS["CAD"]
+            dxy *= values["SEK"] ** DXY_COMPONENT_WEIGHTS["SEK"]
+            dxy *= values["CHF"] ** DXY_COMPONENT_WEIGHTS["CHF"]
+            points.append((normalized_date, dxy))
+    points.sort()
+    if len(points) < 2:
+        raise ValueError("Frankfurter 未返回两条完整的 DXY 组成货币汇率")
+    return _quote_from_close_pair(
+        points[-1][1],
+        points[-2][1],
+        points[-1][0],
+        provider="frankfurter-dxy-calculated",
+        change_basis="official-dxy-formula-adjacent-business-days",
+    )
+
+
+def fetch_frankfurter_dxy_quote() -> dict[str, Any]:
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=10)
+    query = urlencode({"base": "USD", "symbols": ",".join(DXY_COMPONENT_WEIGHTS)})
+    request = Request(
+        f"https://api.frankfurter.dev/v1/{start.isoformat()}..{end.isoformat()}?{query}",
+        headers={"Accept": "application/json", "User-Agent": "Investment OS; local research"},
+    )
+    return parse_frankfurter_dxy(json.loads(urlopen(request, timeout=12).read().decode("utf-8")))
+
+
 def fetch_eastmoney_treasury_yield() -> dict[str, dict[str, Any]]:
     query = urlencode({
         "reportName": "RPTA_WEB_TREASURYYIELD",
@@ -454,6 +682,30 @@ def fetch_macro_indicators(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
         )
     else:
         updates["us10y2y"] = _macro_indicator_update("us10y2y", status="missing", error=treasury_error or "缺少美国2年期或10年期利率")
+    dedicated_quotes = {
+        "vix": fetch_cboe_vix_quote,
+        "cny": fetch_frankfurter_usd_cny_quote,
+        "gold": lambda: tencent_futures_quote(TENCENT_FUTURES_SPECS["gold"]),
+        "wti": lambda: tencent_futures_quote(TENCENT_FUTURES_SPECS["wti"]),
+    }
+    for key, fetch_quote in dedicated_quotes.items():
+        try:
+            quote = fetch_quote()
+            close = _macro_number(quote.get("close"))
+            previous_close = _macro_number(quote.get("previous_close"))
+            if close is None or previous_close in (None, 0):
+                raise ValueError("缺少相邻有效收盘值")
+            updates[key] = _macro_indicator_update(
+                key,
+                close,
+                change=close - previous_close,
+                change_pct=quote.get("change_pct"),
+                as_of=quote.get("as_of"),
+                provider=quote.get("provider", ""),
+                fallback_reason=quote.get("fallback_reason"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            updates[key] = _macro_indicator_update(key, status="missing", error=str(exc))
     for key, spec in MACRO_MARKET_QUOTE_SPECS.items():
         try:
             quote = preferred_us_quote(paths, spec["endpoint"], spec["symbol"])
@@ -501,7 +753,16 @@ def refresh_macro_context(paths: dict[str, Path], refreshed_at: str | None = Non
     return copy.deepcopy(snapshot)
 
 
-def create_http_server(workspace: Path, host: str, port: int) -> ThreadingHTTPServer:
+def create_http_server(
+    workspace: Path,
+    host: str,
+    port: int,
+    authenticator: FirebaseAuthenticator | None = None,
+    registry: UserWorkspaceRegistry | None = None,
+    vault: CredentialVault | None = None,
+    firebase_web_config: dict[str, Any] | None = None,
+    session_store: SessionCookieStore | None = None,
+) -> ThreadingHTTPServer:
     http_server = ThreadingHTTPServer(
         (host, port),
         lambda *handler_args, **kwargs: InvestmentHandler(
@@ -511,6 +772,12 @@ def create_http_server(workspace: Path, host: str, port: int) -> ThreadingHTTPSe
         ),
     )
     http_server.paths = workspace_paths(workspace)  # type: ignore[attr-defined]
+    http_server.workspace_root = workspace  # type: ignore[attr-defined]
+    http_server.authenticator = authenticator  # type: ignore[attr-defined]
+    http_server.registry = registry  # type: ignore[attr-defined]
+    http_server.vault = vault  # type: ignore[attr-defined]
+    http_server.firebase_web_config = firebase_web_config or {}  # type: ignore[attr-defined]
+    http_server.session_store = session_store  # type: ignore[attr-defined]
     return http_server
 
 
@@ -555,7 +822,7 @@ def validate_bind_host(host: str) -> str:
     value = str(host).strip()
     if value in {"127.0.0.1", "localhost", "::1"}:
         return value
-    raise ValueError("本版本仅支持 127.0.0.1、localhost 和 ::1；公网/非回环服务属于 CLOUD-01，当前不支持")
+    raise ValueError("CLOUD-01：服务仅允许绑定回环地址（127.0.0.1/localhost/::1），请通过反向代理对外提供访问")
 
 
 def validate_json_structure(value: Any, depth: int = 0) -> None:
@@ -792,6 +1059,41 @@ def backfill_seeded_watch_names(paths: dict[str, Path]) -> None:
         write_json(document, watchlist)
 
 
+CODEX_TRUST_LOCK = threading.Lock()
+
+
+def trust_workspace_in_codex(workspace: Path) -> None:
+    """Idempotently mark a workspace as trusted in CODEX_HOME/config.toml.
+
+    Codex CLI keeps project trust per absolute path.  Without an entry a
+    freshly provisioned per-user workspace can stall analyses on the trust
+    prompt even in non-interactive mode, so every new user workspace is
+    registered here on first login.  String matching keeps this compatible
+    with Python 3.9 (no stdlib TOML writer) and never rewrites entries that
+    were hand-curated by the operator.
+    """
+
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+    config_path = codex_home / "config.toml"
+    escaped = str(workspace.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    header = f'[projects."{escaped}"]'
+    with CODEX_TRUST_LOCK:
+        existing = ""
+        if config_path.exists():
+            existing = config_path.read_text(encoding="utf-8", errors="replace")
+        if header in existing:
+            return
+        if existing:
+            base = existing if existing.endswith("\n") else existing + "\n"
+            content = f"{base}\n{header}\ntrust_level = \"trusted\"\n"
+        else:
+            content = f"{header}\ntrust_level = \"trusted\"\n"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        temporary = config_path.with_suffix(".toml.tmp")
+        temporary.write_text(content, encoding="utf-8")
+        os.replace(temporary, config_path)
+
+
 def ensure_workspace(workspace: Path) -> None:
     paths = workspace_paths(workspace)
     for key, path in paths.items():
@@ -805,7 +1107,7 @@ def ensure_workspace(workspace: Path) -> None:
                 "format": "investment-os/workspace-v1",
                 "created_at": now(),
                 "timezone": "Asia/Shanghai",
-                "markets": ["a-share", "us"],
+                "markets": ["us", "a-share"],
                 "notes": "This JSON document is also valid YAML 1.2.",
             },
         )
@@ -821,6 +1123,7 @@ def ensure_workspace(workspace: Path) -> None:
         if not path.exists():
             write_json(path, content)
     backfill_seeded_watch_names(paths)
+    trust_workspace_in_codex(workspace)
 
 
 def market_document(paths: dict[str, Path], market: str, kind: str) -> Path:
@@ -1838,6 +2141,67 @@ def eastmoney_fundamentals(symbol: str) -> dict[str, Any]:
     return {"provider": "eastmoney", "fetched_at": now(), "data": fields, "raw_fields": row}
 
 
+def eastmoney_bank_metrics(symbol: str) -> dict[str, Any]:
+    if not re.fullmatch(r"\d{6}", symbol):
+        raise ValueError("A 股代码格式不正确")
+    exchange_code = f"{'SH' if symbol.startswith(('5', '6', '9')) else 'SZ'}{symbol}"
+    request = Request(
+        "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew?"
+        + urlencode({"type": "0", "code": exchange_code}),
+        headers={
+            "User-Agent": "Mozilla/5.0 (Investment OS; local research)",
+            "Referer": "https://emweb.securities.eastmoney.com/",
+        },
+    )
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    rows = payload.get("data") or []
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("东方财富未返回银行专项指标")
+    if str(rows[0].get("ORG_TYPE") or "") != "银行":
+        return {
+            "provider": "eastmoney", "endpoint": "ZYZBAjaxNew", "fetched_at": now(),
+            "status": "missing", "applicable": False, "organization_type": rows[0].get("ORG_TYPE"),
+            "history": [], "available_metrics": [], "missing_metrics": [],
+        }
+    metric_specs = {
+        "net_interest_margin": ("NET_INTEREST_MARGIN", "percent"),
+        "net_interest_spread": ("NET_INTEREST_SPREAD", "percent"),
+        "non_performing_loan_ratio": ("NONPERLOAN", "percent"),
+        "non_performing_loan_balance": ("NON_PERFORMING_LOAN", "CNY"),
+        "overdue_loan_balance": ("OVERDUE_LOANS", "CNY"),
+        "provision_coverage_ratio": ("BLDKBBL", "percent"),
+        "loan_loss_provision_ratio": ("LOAN_PROVISION_RATIO", "percent"),
+        "cet1_capital_adequacy_ratio": ("HXYJBCZL", "percent"),
+        "tier1_capital_adequacy_ratio": ("FIRST_ADEQUACY_RATIO", "percent"),
+        "capital_adequacy_ratio": ("NEWCAPITALADER", "percent"),
+    }
+    history: list[dict[str, Any]] = []
+    for row in rows[:8]:
+        as_of = str(row.get("REPORT_DATE") or "")[:10] or None
+        metrics = {
+            name: {"value": row.get(field), "unit": unit, "source_field": field, "as_of": as_of if row.get(field) is not None else None}
+            for name, (field, unit) in metric_specs.items()
+        }
+        history.append({
+            "as_of": as_of, "report_type": row.get("REPORT_DATE_NAME") or row.get("REPORT_TYPE"),
+            "notice_date": str(row.get("NOTICE_DATE") or "")[:10] or None, "metrics": metrics,
+        })
+    latest_metrics: dict[str, Any] = {}
+    for name in metric_specs:
+        latest_metrics[name] = next(
+            (period["metrics"][name] for period in history if period["metrics"][name]["value"] is not None),
+            history[0]["metrics"][name],
+        )
+    available = [name for name, item in latest_metrics.items() if item["value"] is not None]
+    missing = [name for name, item in latest_metrics.items() if item["value"] is None]
+    return {
+        "provider": "eastmoney", "endpoint": "ZYZBAjaxNew", "fetched_at": now(),
+        "status": "ready" if not missing else "partial", "applicable": True, "organization_type": "银行",
+        "latest": {"as_of": history[0]["as_of"], "report_type": history[0]["report_type"], "metrics": latest_metrics},
+        "history": history, "available_metrics": available, "missing_metrics": missing, "raw_fields": rows[0],
+    }
+
+
 def eastmoney_announcements(symbol: str) -> dict[str, Any]:
     query = urlencode({"sr": "-1", "page_size": "5", "page_index": "1", "ann_type": "A", "stock_list": symbol})
     request = Request(f"https://np-anotice-stock.eastmoney.com/api/security/ann?{query}", headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"})
@@ -1995,15 +2359,40 @@ def prepare_research_data(paths: dict[str, Path], market: str, target: str, rese
     if market == "a-share" and symbol and "fundamentals" in mode["required_data"]:
         try:
             bundle["fundamentals"] = eastmoney_fundamentals(symbol)
-            bundle["fundamentals"]["cross_validation"] = {"status": "partial", "required_secondary_source": "cninfo", "note": "已准备东方财富财务摘要；巨潮资讯原文仍需在执行中交叉核验。"}
+            bundle["fundamentals"]["cross_validation"] = {"status": "partial", "required_secondary_source": "cninfo", "note": "已准备东方财富财务摘要；巨潮资讯原文提取结果见公告数据。"}
             bundle["sources"]["fundamentals"] = {"status": "partial", "provider": "eastmoney", "fetched_at": bundle["fundamentals"]["fetched_at"]}
         except Exception as exc:  # noqa: BLE001
             bundle["sources"]["fundamentals"] = {"status": "error", "error": str(exc)}
             bundle["errors"].append(f"财务数据：{exc}")
+        if research_mode == "dividend-bank":
+            try:
+                bank_metrics = eastmoney_bank_metrics(symbol)
+                bundle.setdefault("fundamentals", {})["bank_metrics"] = bank_metrics
+                if bank_metrics.get("applicable") and bank_metrics.get("status") == "ready" and bundle["sources"]["fundamentals"].get("status") != "error":
+                    bundle["sources"]["fundamentals"]["bank_metrics_status"] = "ready"
+                else:
+                    bundle["sources"]["fundamentals"]["status"] = "partial"
+                    bundle["sources"]["fundamentals"]["bank_metrics_status"] = bank_metrics.get("status")
+            except Exception as exc:  # noqa: BLE001
+                bundle.setdefault("fundamentals", {})["bank_metrics"] = {"provider": "eastmoney", "status": "error", "applicable": None, "error": str(exc)}
+                bundle["sources"].setdefault("fundamentals", {"provider": "eastmoney"})["status"] = "partial"
+                bundle["sources"]["fundamentals"]["bank_metrics_status"] = "error"
+                bundle["errors"].append(f"银行专项指标：{exc}")
     if market == "a-share" and symbol and "announcements" in mode["required_data"]:
         try:
-            bundle["announcements"] = eastmoney_announcements(symbol)
-            bundle["sources"]["announcements"] = {"status": "ready", "provider": "eastmoney", "fetched_at": bundle["announcements"]["fetched_at"]}
+            announcements = eastmoney_announcements(symbol)
+            cninfo_documents = prepare_cninfo_documents(symbol)
+            announcements["cninfo_documents"] = cninfo_documents
+            bundle["announcements"] = announcements
+            has_metadata = bool(announcements.get("items"))
+            documents_status = cninfo_documents.get("status")
+            source_status = "ready" if has_metadata and documents_status == "ready" else "partial" if has_metadata or documents_status in {"ready", "partial"} else "missing"
+            bundle["sources"]["announcements"] = {
+                "status": source_status,
+                "provider": "eastmoney+cninfo",
+                "fetched_at": cninfo_documents.get("fetched_at") or announcements.get("fetched_at"),
+                "document_status": documents_status,
+            }
         except Exception as exc:  # noqa: BLE001
             bundle["sources"]["announcements"] = {"status": "error", "error": str(exc)}
             bundle["errors"].append(f"公告与事件：{exc}")
@@ -2574,17 +2963,13 @@ def search_a_share_instruments(query: str) -> tuple[list[dict[str, str]], str, s
     return [], "eastmoney/tencent", ""
 
 
-def search_us_instruments(query: str) -> list[dict[str, str]]:
-    """Search US instruments without requiring an OpenBB REST service or key."""
+def search_us_yahoo(query: str) -> list[dict[str, str]]:
     request = Request(
         "https://query2.finance.yahoo.com/v1/finance/search?"
         + urlencode({"q": query, "quotesCount": "10", "newsCount": "0"}),
         headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
     )
-    try:
-        payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"美股证券搜索暂时不可用：{exc}") from exc
+    payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
     accepted_types = {"EQUITY", "ETF", "MUTUALFUND"}
     results: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -2594,15 +2979,58 @@ def search_us_instruments(query: str) -> list[dict[str, str]]:
         if not symbol or not name or str(row.get("quoteType", "")).upper() not in accepted_types or symbol in seen:
             continue
         seen.add(symbol)
-        results.append(
-            {
-                "symbol": symbol,
-                "name": name,
-                "exchange": str(row.get("exchDisp") or row.get("exchange") or "US"),
-                "provider": "yahoo-finance",
-            }
-        )
+        results.append({
+            "symbol": symbol,
+            "name": name,
+            "exchange": str(row.get("exchDisp") or row.get("exchange") or "US"),
+            "provider": "yahoo-finance",
+        })
     return results
+
+
+def search_us_tencent(query: str) -> list[dict[str, str]]:
+    request = Request(
+        "https://smartbox.gtimg.cn/s3/?" + urlencode({"v": "2", "q": query, "t": "all"}),
+        headers={"Referer": "https://gu.qq.com/", "User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+    )
+    raw = urlopen(request, timeout=10).read().decode("utf-8", errors="replace")
+    match = re.search(r'v_hint="([^"]*)"', raw)
+    if not match or not match.group(1):
+        return []
+    try:
+        hint = json.loads(f'"{match.group(1)}"')
+    except json.JSONDecodeError:
+        hint = match.group(1)
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in hint.split("^"):
+        fields = entry.split("~")
+        if len(fields) < 5 or fields[0].lower() != "us":
+            continue
+        raw_symbol, name, security_type = fields[1], fields[2].strip(), fields[4].upper()
+        symbol = raw_symbol.split(".", 1)[0].strip().upper()
+        if not symbol or not name or security_type != "GP" or symbol in seen:
+            continue
+        seen.add(symbol)
+        results.append({"symbol": symbol, "name": name, "exchange": "US", "provider": "tencent"})
+    return results
+
+
+def search_us_instruments(query: str) -> tuple[list[dict[str, str]], str, str]:
+    """Use Yahoo first, then Tencent when Yahoo blocks the server IP."""
+    failures: list[str] = []
+    for provider, search in (("yahoo-finance", search_us_yahoo), ("tencent", search_us_tencent)):
+        try:
+            results = search(query)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{provider}: {exc}")
+            continue
+        if results:
+            fallback = "" if not failures else "Yahoo Finance 暂不可用，已切换至腾讯公开证券目录"
+            return results, provider, fallback
+    if failures:
+        raise ValueError("美股证券目录暂时无法连接，请稍后重试或使用“手动填写”")
+    return [], "yahoo-finance/tencent", ""
 
 
 def search_instruments(market: str, query: str) -> dict[str, Any]:
@@ -2616,7 +3044,8 @@ def search_instruments(market: str, query: str) -> dict[str, Any]:
     if market == "a-share":
         results, provider, fallback = search_a_share_instruments(query)
         return {"market": market, "provider": provider, "fallback": fallback, "results": results}
-    return {"market": market, "provider": "yahoo-finance", "results": search_us_instruments(query)}
+    results, provider, fallback = search_us_instruments(query)
+    return {"market": market, "provider": provider, "fallback": fallback, "results": results}
 
 
 def fetch_a_share_market(symbols: list[str]) -> dict[str, Any]:
@@ -2696,6 +3125,7 @@ def refresh_a_share_quotes(paths: dict[str, Path]) -> tuple[dict[str, Any], dict
         "indexes": snapshot["indexes"],
         "quotes": snapshot["quotes"],
         "errors": snapshot["errors"],
+        "fallbacks": snapshot.get("fallbacks", []),
     }
     safe_time = datetime.now().astimezone().strftime("%H%M%S")
     with WRITE_LOCK:
@@ -2825,7 +3255,12 @@ def yahoo_us_chart_quote(symbol: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fetch an internally-consistent Yahoo daily close pair as the fallback."""
     request = Request(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d",
-        headers={"User-Agent": "Mozilla/5.0 (Investment OS; local research)"},
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+            "Accept": "application/json,text/plain,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://finance.yahoo.com/",
+        },
     )
     payload = json.loads(urlopen(request, timeout=10).read().decode("utf-8"))
     result = payload.get("chart", {}).get("result", [])[0] or {}
@@ -2874,31 +3309,84 @@ def openbb_us_historical_quote(paths: dict[str, Path], endpoint: str, symbol: st
 
 
 def preferred_us_quote(paths: dict[str, Path] | None, endpoint: str, symbol: str) -> dict[str, Any]:
-    """Prefer OpenBB only when its local API is running; otherwise use direct Yahoo."""
+    """Prefer market feeds, then calculate DXY from audited FX components."""
+    failures: list[str] = []
     if paths:
         try:
             return openbb_us_historical_quote(paths, endpoint, symbol)
         except Exception as exc:  # noqa: BLE001
-            quote, meta = yahoo_us_chart_quote(symbol)
+            failures.append(f"OpenBB：{exc}")
+    try:
+        quote, meta = yahoo_us_chart_quote(symbol)
+        return {
+            **quote,
+            "provider": "yahoo-finance",
+            "fallback_reason": "；".join(failures) or None,
+            "name": meta.get("longName") or meta.get("shortName") or symbol,
+        }
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"Yahoo Finance：{exc}")
+    if endpoint == "/api/v1/equity/price/historical":
+        try:
+            quote = tencent_us_equity_quote(symbol)
             return {
                 **quote,
-                "provider": "yahoo-finance",
-                "fallback_reason": f"OpenBB 降级：{exc}",
-                "name": meta.get("longName") or meta.get("shortName") or symbol,
+                "fallback_reason": "；".join(failures),
             }
-    quote, meta = yahoo_us_chart_quote(symbol)
-    return {**quote, "provider": "yahoo-finance", "name": meta.get("longName") or meta.get("shortName") or symbol}
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"腾讯财经：{exc}")
+    if symbol == "DX-Y.NYB":
+        try:
+            quote = fetch_frankfurter_dxy_quote()
+            return {
+                **quote,
+                "fallback_reason": "；".join(failures),
+                "name": "US Dollar Index (calculated)",
+            }
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"Frankfurter DXY：{exc}")
+    raise ValueError("；".join(failures))
+
+
+def preferred_us_index_quote(paths: dict[str, Path] | None, symbol: str) -> dict[str, Any]:
+    """Use Tencent Finance for US-index fallback when OpenBB/Yahoo are unavailable."""
+    failures: list[str] = []
+    if paths:
+        try:
+            return openbb_us_historical_quote(paths, "/api/v1/index/price/historical", symbol)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"OpenBB：{exc}")
+    try:
+        quote, meta = yahoo_us_chart_quote(symbol)
+        fallback_reason = "；".join(failures)
+        return {
+            **quote,
+            "provider": "yahoo-finance",
+            "fallback_reason": fallback_reason or None,
+            "name": meta.get("longName") or meta.get("shortName") or symbol,
+        }
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"Yahoo Finance：{exc}")
+    tencent_symbol = TENCENT_US_INDEX_SPECS.get(symbol)
+    if not tencent_symbol:
+        raise ValueError("不支持的腾讯美股指数代码")
+    try:
+        quote = tencent_us_index_quote(tencent_symbol)
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"腾讯财经：{exc}")
+        raise ValueError("；".join(failures)) from exc
+    return {**quote, "fallback_reason": "；".join(failures), "name": quote.get("name") or symbol}
 
 
 def fetch_us_market_indexes(paths: dict[str, Path] | None = None) -> dict[str, Any]:
-    """Fetch broad US indexes through OpenBB first, then direct Yahoo as an explicit fallback."""
+    """Fetch broad US indexes through OpenBB/Yahoo, then Tencent Finance."""
     index_specs = {"标普 500": "^GSPC", "纳斯达克综合": "^IXIC", "道琼斯工业": "^DJI", "罗素 2000": "^RUT"}
     indexes: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     fallbacks: list[str] = []
     for label, symbol in index_specs.items():
         try:
-            quote = preferred_us_quote(paths, "/api/v1/index/price/historical", symbol)
+            quote = preferred_us_index_quote(paths, symbol)
             fallback_reason = quote.pop("fallback_reason", "")
             if fallback_reason:
                 fallbacks.append(f"{label}：{fallback_reason}")
@@ -3017,6 +3505,7 @@ def refresh_us_market_indexes(paths: dict[str, Path]) -> tuple[dict[str, Any], d
         "indexes": snapshot["indexes"],
         "quotes": snapshot["quotes"],
         "errors": snapshot["errors"],
+        "fallbacks": snapshot.get("fallbacks", []),
     }
     safe_time = datetime.now().astimezone().strftime("%H%M%S")
     with WRITE_LOCK:
@@ -3278,6 +3767,12 @@ def classify_execution_error(message: str, execution_status: str = "") -> dict[s
         return {"code": "timeout", "label": "执行超时", "next_step": "检查过程记录后，可使用同一份原始数据重试。"}
     if "未找到 codex" in message or "codex command" in text:
         return {"code": "codex-unavailable", "label": "Codex CLI 不可用", "next_step": "确认 Codex CLI 已安装、已登录，并重启本机服务。"}
+    # 模型密钥相关：codex stdout 会带 "Missing environment variable: COMPANY_API_KEY"
+    # 或 newapi 返回 "401 Unauthorized: Invalid token"
+    if "missing environment variable" in text and "company_api_key" in text:
+        return {"code": "missing-api-key", "label": "未配置模型密钥", "next_step": "请在「密钥」页填写公司模型 API Key 后重试。"}
+    if "401" in text and ("unauthorized" in text or "invalid token" in text):
+        return {"code": "invalid-api-key", "label": "模型密钥无效", "next_step": "请检查「密钥」页配置的 API Key 是否正确、是否已过期，修正后重试。"}
     if "research data" in text or "研究数据包" in message:
         return {"code": "research-data", "label": "研究资料不完整", "next_step": "重新准备资料，并核对来源状态。"}
     if execution_status == "failed":
@@ -3382,9 +3877,11 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
             enqueue_analysis(paths, run_dir)
 
 
-def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: str, analysis_type: str, network_supplement: bool = False) -> list[str]:
+def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: str, analysis_type: str, network_supplement: bool = False, model: str | None = None) -> list[str]:
     """Build the exact Codex invocation so network-enabled runs stay auditable."""
     command = [executable, "exec", "--json", "--skip-git-repo-check", "--cd", str(workspace)]
+    if model and model in AVAILABLE_MODELS:
+        command.extend(["-m", model])
     if analysis_type in {"morning", "intraday", "research", "discipline-draft"} or (analysis_type == "close-review" and network_supplement):
         command.extend([
             "--sandbox", "workspace-write",
@@ -3393,6 +3890,31 @@ def codex_command(executable: str, workspace: Path, summary_path: Path, prompt: 
             "--config", 'web_search="live"',
         ])
     return command + ["--output-last-message", str(summary_path), prompt]
+
+
+def analysis_environment(paths: dict[str, Path]) -> dict[str, str]:
+    """Build the Codex child environment for one user's workspace.
+
+    The model endpoint is fixed by the company deployment, while the API key is
+    the caller's own.  The key is decrypted here, handed to the child process,
+    and never written to records, logs or responses.
+    """
+    environment = dict(os.environ)
+    environment["OPENAI_BASE_URL"] = COMPANY_MODEL_BASE_URL
+    vault = CREDENTIAL_VAULT
+    if vault is None:
+        return environment
+    user_root = paths["root"]
+    try:
+        api_key = vault.load(user_root)
+    except SecretStorageError:
+        api_key = None
+    if api_key:
+        environment[COMPANY_MODEL_API_KEY_ENV] = api_key
+    else:
+        # Never let a user silently inherit the server operator's key.
+        environment.pop(COMPANY_MODEL_API_KEY_ENV, None)
+    return environment
 
 
 def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, Any]) -> None:
@@ -3419,7 +3941,14 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
 
     executable = shutil.which("codex")
     prompt = create_prompt(record, context_path, research_sources_path, result_path)
-    command = codex_command(executable, paths["root"], summary_path, prompt, record["analysis_type"], bool(record.get("network_supplement"))) if executable else []
+    selected_model = None
+    vault = CREDENTIAL_VAULT
+    if vault is not None:
+        try:
+            selected_model = vault.load_model(paths["root"])
+        except SecretStorageError:
+            selected_model = None
+    command = codex_command(executable, paths["root"], summary_path, prompt, record["analysis_type"], bool(record.get("network_supplement")), selected_model or DEFAULT_MODEL) if executable else []
     execution = {
         "schema": "investment-os/codex-execution-v1",
         "started_at": record["started_at"],
@@ -3444,7 +3973,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         # short-lived helper processes; if one inherits a pipe, communicate()
         # can wait forever after the main CLI process has already completed.
         with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open("w", encoding="utf-8") as stderr_file:
-            process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file, text=True, start_new_session=True)
+            process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file, text=True, start_new_session=True, env=analysis_environment(paths))
             deadline = time.monotonic() + timeout_seconds
             while process.poll() is None:
                 if time.monotonic() >= deadline:
@@ -3463,7 +3992,10 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         events_path.write_text(stdout, encoding="utf-8")
         execution.update({"exit_code": process.returncode, "status": "completed" if process.returncode == 0 else "failed"})
         if process.returncode != 0:
-            raise RuntimeError((stderr or stdout or "Codex 未返回错误详情").strip()[-1600:])
+            # codex 把运行时错误以 JSON 事件流写到 stdout，stderr 往往只有无关的 stdin 提示。
+            # 合并两者取有效错误信息（最后 1600 字符），让 classify_execution_error 能精准识别。
+            combined = "\n".join(part for part in [stdout, stderr] if part).strip()
+            raise RuntimeError(combined[-1600:] or "Codex 未返回错误详情")
         if not result_path.exists() and record.get("discipline_draft_requested"):
             # The structured action card is independently validated below.  If
             # Codex omitted only the Markdown deliverable, render a transparent
@@ -3561,21 +4093,145 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
 class InvestmentHandler(SimpleHTTPRequestHandler):
     server_version = "InvestmentOS/0.2"
 
+    current_user: AuthenticatedUser | None = None
+    _user_paths: dict[str, Path] | None = None
+
+    @property
+    def authenticator(self) -> FirebaseAuthenticator | None:
+        return getattr(self.server, "authenticator", None)
+
+    @property
+    def registry(self) -> UserWorkspaceRegistry | None:
+        return getattr(self.server, "registry", None)
+
+    @property
+    def vault(self) -> CredentialVault | None:
+        return getattr(self.server, "vault", None)
+
+    @property
+    def auth_enabled(self) -> bool:
+        authenticator = self.authenticator
+        return bool(authenticator and authenticator.enabled and self.registry)
+
     @property
     def paths(self) -> dict[str, Path]:
+        if self._user_paths is not None:
+            return self._user_paths
         return self.server.paths  # type: ignore[attr-defined]
+
+    def _read_cookie(self, cookie_name: str) -> str | None:
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return None
+        for part in raw.split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == cookie_name:
+                return value
+        return None
+
+    def _session_cookie_header(self, session_id: str | None) -> str:
+        """构造 Set-Cookie 值；必须通过 send_json(cookies=...) 在状态行之后写入。"""
+
+        if session_id is None:
+            return f"{SESSION_COOKIE_NAME}=deleted; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+        return f"{SESSION_COOKIE_NAME}={session_id}; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax"
+
+    # 会触发 codex 分析的 POST 路径前缀/后缀。命中任一即视为分析类请求。
+    ANALYSIS_POST_PATHS = (
+        "/api/analyze",
+        "/api/analysis-preflight",
+    )
+    ANALYSIS_POST_SUFFIXES = ("/research", "/regenerate", "/retry")
+
+    def _is_analysis_post(self, path: str) -> bool:
+        if path in self.ANALYSIS_POST_PATHS:
+            return True
+        if path.endswith(self.ANALYSIS_POST_SUFFIXES) and (
+            path.startswith("/api/instruments/") or path.startswith("/api/analyses/")
+        ):
+            return True
+        return False
+
+    def _require_model_credentials_if_needed(self, path: str) -> None:
+        """分析类 POST 必须先配置模型密钥，否则直接 400 拒绝。"""
+
+        if not self.auth_enabled:
+            return
+        vault = self.server.vault  # type: ignore[attr-defined]
+        if vault is None:
+            return
+        if not self._is_analysis_post(urlparse(path).path):
+            return
+        if not CredentialVault.has_credentials(self.user_root()):
+            raise ValueError("尚未配置模型密钥，请先在「密钥」页填写后再发起分析。")
+
+    def authenticate(self, path: str) -> None:
+        """Pin the request to a verified user; no-op when auth is disabled."""
+
+        self.current_user = None
+        self._user_paths = None
+        if not self.auth_enabled or path in PUBLIC_API_PATHS:
+            return
+
+        authorization = self.headers.get("Authorization")
+        session_store = self.server.session_store  # type: ignore[attr-defined]
+
+        if authorization:
+            user = self.authenticator.verify(authorization)  # type: ignore[union-attr]
+        elif session_store is not None:
+            session_id = self._read_cookie(SESSION_COOKIE_NAME)
+            if session_id is None and path == "/api/health":
+                return
+            if session_id is None:
+                raise AuthenticationError("缺少登录凭证，请先登录")
+            entry = session_store.get(session_id)
+            if entry is None:
+                raise AuthenticationError("登录状态已失效，请重新登录")
+            user = entry.user
+        elif path == "/api/health":
+            return
+        else:
+            raise AuthenticationError("缺少登录凭证，请先登录")
+
+        user_root = self.registry.ensure(user)  # type: ignore[union-attr]
+        self.current_user = user
+        self._user_paths = workspace_paths(user_root)
+
+    def user_root(self) -> Path:
+        if self.current_user is None or self.registry is None:
+            raise AuthenticationError("请先登录")
+        return self.registry.user_root(self.current_user.uid)
+
+    def workspace_label(self) -> str:
+        """Never leak host filesystem paths to the browser once auth is on."""
+
+        if self.auth_enabled:
+            return f"用户工作区 · {self.current_user.uid}" if self.current_user else "未登录"
+        return str(self.paths["root"])
+
+    def send_auth_error(self, exc: Exception, head: bool = False) -> None:
+        if isinstance(exc, AuthorizationError):
+            self.send_json({"error": str(exc) or "无权访问"}, HTTPStatus.FORBIDDEN, head=head)
+            return
+        self.send_json(
+            {"error": str(exc) or "请先登录", "code": "auth_required"},
+            HTTPStatus.UNAUTHORIZED,
+            head=head,
+        )
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        print(f"[{now()}] {fmt % args}")
+        print(f"[{now()}] {fmt % args}", flush=True)
 
-    def send_json(self, payload: Any, status: int = HTTPStatus.OK, head: bool = False) -> None:
+    def send_json(self, payload: Any, status: int = HTTPStatus.OK, head: bool = False, cookies: list[str] | None = None) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        for cookie in cookies or []:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Length", str(0 if head else len(encoded)))
         self.end_headers()
         if not head:
@@ -3688,17 +4344,62 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         try:
+            if parsed.path.startswith("/api/") or parsed.path.startswith("/reports/"):
+                self.authenticate(parsed.path)
+            if parsed.path == "/api/auth/config":
+                self.send_json(
+                    {
+                        "auth_required": self.auth_enabled,
+                        "firebase": getattr(self.server, "firebase_web_config", {}),
+                        "model_base_url": COMPANY_MODEL_BASE_URL,
+                        "available_models": AVAILABLE_MODELS,
+                        "default_model": DEFAULT_MODEL,
+                    }
+                )
+                return
+            if parsed.path == "/api/auth/session":
+                session_store = self.server.session_store  # type: ignore[attr-defined]
+                if session_store is not None:
+                    session_id = self._read_cookie(SESSION_COOKIE_NAME)
+                    if session_id:
+                        entry = session_store.get(session_id)
+                        if entry is not None:
+                            self.current_user = entry.user
+                            self._user_paths = workspace_paths(self.registry.ensure(entry.user))  # type: ignore[union-attr]
+                if self.current_user is None:
+                    self.send_json({"auth_required": self.auth_enabled, "user": None, "credentials": {"configured": False}})
+                    return
+                vault = self.vault
+                selected_model = None
+                if vault is not None:
+                    try:
+                        selected_model = vault.load_model(self.user_root())
+                    except SecretStorageError:
+                        selected_model = None
+                self.send_json(
+                    {
+                        "auth_required": True,
+                        "user": self.current_user.public_profile(),
+                        "credentials": {
+                            "configured": CredentialVault.has_credentials(self.user_root()),
+                            "model_base_url": COMPANY_MODEL_BASE_URL,
+                            "model": selected_model or DEFAULT_MODEL,
+                            "available_models": AVAILABLE_MODELS,
+                        },
+                    }
+                )
+                return
             if parsed.path == "/api/health":
-                self.send_json({"status": "ok", "workspace": str(self.paths["root"]), "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "analysis_concurrency": ANALYSIS_WORKER_COUNT or analysis_worker_count(), "time": now()})
+                self.send_json({"status": "ok", "workspace": self.workspace_label(), "auth_required": self.auth_enabled, "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "analysis_concurrency": ANALYSIS_WORKER_COUNT or analysis_worker_count(), "time": now()})
                 return
             if parsed.path == "/api/openbb/status":
                 self.send_json(openbb_status(self.paths, refresh=True))
                 return
             if parsed.path == "/api/dashboard":
-                markets = {market: get_market_data(self.paths, market) for market in ("a-share", "us")}
+                markets = {market: get_market_data(self.paths, market) for market in ("us", "a-share")}
                 self.send_json(
                     {
-                        "workspace": str(self.paths["root"]),
+                        "workspace": self.workspace_label(),
                         "macro_context": read_macro_context(self.paths),
                         "markets": {
                             market: {
@@ -3717,11 +4418,11 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 )
                 return
             if parsed.path == "/api/market":
-                market = query.get("market", ["a-share"])[0]
+                market = query.get("market", ["us"])[0]
                 self.send_json(get_market_data(self.paths, market))
                 return
             if parsed.path == "/api/instruments/search":
-                market = query.get("market", ["a-share"])[0]
+                market = query.get("market", ["us"])[0]
                 term = query.get("q", [""])[0]
                 self.send_json(search_instruments(market, term))
                 return
@@ -3792,6 +4493,19 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 self.send_json({"record": record, "result": result, "has_archived_report": archived_report, "report_is_summary": report_is_summary, "report_format": "html" if is_html else "markdown" if result_path else None, "execution": read_json(run_dir / "execution.json", {}), "result_meta": read_json(run_dir / "result-meta.json", {}), "research_data": context.get("research_data"), "logs": log_names})
                 return
             self.send_public_asset(parsed.path)
+        except (AuthenticationError, AuthorizationError) as exc:
+            # 直接导航打开报告但未登录时，跳回工作台登录；登录后由 #report= 路由自动打开。
+            # 仅针对独立报告页；embed=1 是工作台内 fetch 预览，保持 JSON 401 走前端兜底。
+            report_path = urlparse(self.path).path
+            if report_path.startswith("/reports/") and report_path.count("/") == 2 and "embed=1" not in self.path:
+                report_id = report_path.rsplit("/", 1)[-1]
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", f"/#report={report_id}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_auth_error(exc)
+            return
         except ValueError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -3802,7 +4516,23 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             self.require_same_origin()
+            self.authenticate(urlparse(self.path).path)
+            self._require_model_credentials_if_needed(self.path)
             body = self.read_body()
+            if self.path == "/api/auth/credentials":
+                self.handle_store_credentials(body)
+                return
+            if self.path == "/api/auth/cookie":
+                session_store = self.server.session_store  # type: ignore[attr-defined]
+                if session_store is None:
+                    self.send_json({"error": "Cookie 认证未启用"}, HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                session_id = session_store.create(self.current_user)  # type: ignore[union-attr]
+                self.send_json(
+                    {"ok": True, "user": self.current_user.public_profile()},  # type: ignore[union-attr]
+                    cookies=[self._session_cookie_header(session_id)],
+                )
+                return
             if self.path == "/api/market":
                 market = body.get("market")
                 positions = body.get("positions")
@@ -4265,14 +4995,60 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "record": record, "quote_refresh": quote_refresh}, HTTPStatus.ACCEPTED)
                 return
             self.send_json({"error": "未知接口"}, HTTPStatus.NOT_FOUND)
+        except (AuthenticationError, AuthorizationError) as exc:
+            self.send_auth_error(exc)
         except ForbiddenOriginError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
         except PayloadTooLargeError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except SecretStorageError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except (ValueError, json.JSONDecodeError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except FileExistsError:
             self.send_json({"error": "任务标识冲突，请重试"}, HTTPStatus.CONFLICT)
+
+    def handle_store_credentials(self, body: dict[str, Any]) -> None:
+        """Persist the caller's own model API key and selected model; the key never comes back."""
+
+        if not self.auth_enabled or self.current_user is None:
+            raise AuthenticationError("请先登录后再配置模型密钥")
+        vault = self.vault
+        if vault is None:
+            raise SecretStorageError("服务端未配置密钥加密，无法保存模型密钥")
+        user_root = self.user_root()
+        model = body.get("model")
+        if model is not None:
+            if not isinstance(model, str) or model not in AVAILABLE_MODELS:
+                raise ValueError("模型选择不正确")
+            vault.set_model(user_root, model)
+        api_key = body.get("model_api_key")
+        if api_key is None:
+            if "model_api_key" in body:
+                vault.clear(user_root)
+                self.send_json({"ok": True, "configured": False})
+                return
+            self.send_json(
+                {
+                    "ok": True,
+                    "configured": CredentialVault.has_credentials(user_root),
+                    "model_base_url": COMPANY_MODEL_BASE_URL,
+                    "model": vault.load_model(user_root) or DEFAULT_MODEL,
+                }
+            )
+            return
+        if not isinstance(api_key, str):
+            raise ValueError("模型密钥格式不正确")
+        vault.store(user_root, api_key)
+        self.send_json(
+            {
+                "ok": True,
+                "configured": True,
+                "hint": CredentialVault.fingerprint(api_key),
+                "model_base_url": COMPANY_MODEL_BASE_URL,
+                "model": vault.load_model(user_root) or DEFAULT_MODEL,
+            }
+        )
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         try:
@@ -4287,8 +5063,21 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         try:
             self.require_same_origin()
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/auth/cookie":
+                session_store = self.server.session_store  # type: ignore[attr-defined]
+                if session_store is not None:
+                    session_id = self._read_cookie(SESSION_COOKIE_NAME)
+                    if session_id:
+                        session_store.delete(session_id)
+                self.send_json({"ok": True}, cookies=[self._session_cookie_header(None)])
+                return
+            self.authenticate(parsed.path)
         except ForbiddenOriginError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
+            return
+        except (AuthenticationError, AuthorizationError) as exc:
+            self.send_auth_error(exc)
             return
         parsed = urlparse(self.path)
         transaction_prefix = "/api/transactions/"
@@ -4356,23 +5145,95 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
         self.send_json({"ok": True, "deleted_id": analysis_id})
 
 
+def load_firebase_web_config(path: Path | None) -> dict[str, Any]:
+    """Read the public Firebase Web SDK config the browser needs to sign in."""
+
+    if path is None:
+        return {}
+    resolved = path.expanduser().resolve()
+    try:
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Firebase Web 配置读取失败：{resolved}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Firebase Web 配置必须是 JSON 对象")
+    allowed = {"apiKey", "authDomain", "projectId", "storageBucket", "messagingSenderId", "appId", "measurementId"}
+    return {key: value for key, value in payload.items() if key in allowed}
+
+
 def main() -> None:
+    global CREDENTIAL_VAULT
     parser = argparse.ArgumentParser(description="Start the local Investment OS web workspace")
     parser.add_argument("--workspace", type=Path, default=Path.home() / "Documents" / "InvestmentOS")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument(
+        "--firebase-admin-credentials",
+        type=Path,
+        default=None,
+        help="Firebase 服务账号私钥路径；提供后所有 API 都要求登录",
+    )
+    parser.add_argument(
+        "--firebase-web-config",
+        type=Path,
+        default=None,
+        help="Firebase Web SDK 公开配置（JSON），供前端登录使用",
+    )
+    parser.add_argument(
+        "--credential-encryption-key-file",
+        type=Path,
+        default=None,
+        help="Fernet 密钥文件路径，用于加密保存每位用户的模型 API Key",
+    )
     args = parser.parse_args()
     try:
         validate_bind_host(args.host)
     except ValueError as exc:
         parser.error(str(exc))
     workspace = args.workspace.expanduser().resolve()
-    ensure_workspace(workspace)
+
+    authenticator: FirebaseAuthenticator | None = None
+    registry: UserWorkspaceRegistry | None = None
+    vault: CredentialVault | None = None
+    firebase_web_config: dict[str, Any] = {}
+
+    if args.firebase_admin_credentials is not None:
+        try:
+            authenticator = FirebaseAuthenticator(args.firebase_admin_credentials)
+            firebase_web_config = load_firebase_web_config(args.firebase_web_config)
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        registry = UserWorkspaceRegistry(workspace, ensure_workspace)
+        if args.credential_encryption_key_file is not None:
+            try:
+                vault = CredentialVault.from_key_file(args.credential_encryption_key_file)
+            except (FileNotFoundError, SecretStorageError) as exc:
+                parser.error(str(exc))
+            CREDENTIAL_VAULT = vault
+        else:
+            print("[warn] 未提供 --credential-encryption-key-file，用户无法保存自己的模型密钥")
+    else:
+        ensure_workspace(workspace)
+        recover_pending_analyses(workspace_paths(workspace))
+
     start_analysis_worker()
-    recover_pending_analyses(workspace_paths(workspace))
-    server = create_http_server(workspace, args.host, args.port)
+    session_store = SessionCookieStore() if authenticator is not None else None
+    server = create_http_server(
+        workspace,
+        args.host,
+        args.port,
+        authenticator=authenticator,
+        registry=registry,
+        vault=vault,
+        firebase_web_config=firebase_web_config,
+        session_store=session_store,
+    )
     print(f"Investment OS is running at http://{args.host}:{args.port}")
     print(f"Workspace: {workspace}")
+    if authenticator is not None:
+        print(f"Authentication: Firebase project {authenticator.project_id}")
+    else:
+        print("Authentication: disabled (single-user mode)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
