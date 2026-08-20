@@ -832,9 +832,9 @@ def same_origin(request_host: str, origin: str) -> bool:
 
 def validate_bind_host(host: str) -> str:
     value = str(host).strip()
-    if value in {"127.0.0.1", "localhost", "::1"}:
+    if value in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}:
         return value
-    raise ValueError("CLOUD-01：服务仅允许绑定回环地址（127.0.0.1/localhost/::1），请通过反向代理对外提供访问")
+    raise ValueError("仅支持回环地址或全接口监听（0.0.0.0/::）；不支持绑定特定非回环 IP")
 
 
 def validate_json_structure(value: Any, depth: int = 0) -> None:
@@ -3211,7 +3211,7 @@ def read_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
         "schema": TREND_MONITOR_SCHEMA,
         "generatedAt": None,
         "cacheStatus": "missing",
-        "provider": "Yahoo Finance public chart endpoint",
+        "provider": "Yahoo Finance / Tencent Finance",
         "model": TREND_MONITOR_MODEL,
         "summary": {"total": 0, "yes": 0, "neutral": 0, "no": 0, "coreYes": 0, "coreTotal": 0},
         "records": [],
@@ -3238,7 +3238,7 @@ def _trend_atr(highs: list[float], lows: list[float], closes: list[float], windo
     return _trend_sma(ranges, window)
 
 
-def fetch_trend_chart(symbol: str) -> dict[str, Any]:
+def fetch_yahoo_trend_chart(symbol: str) -> dict[str, Any]:
     encoded = quote(symbol, safe="-._")
     request = Request(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=6mo&interval=1d&includePrePost=false",
@@ -3263,7 +3263,55 @@ def fetch_trend_chart(symbol: str) -> dict[str, Any]:
             rows.append({"timestamp": float(timestamp), "high": values[0], "low": values[1], "close": values[2]})  # type: ignore[list-item]
     if len(rows) < TREND_MONITOR_MODEL["min_history_days"]:
         raise ValueError("有效日线少于 60 根")
-    return {"meta": result.get("meta") or {}, "rows": rows}
+    return {"meta": {**(result.get("meta") or {}), "provider": "Yahoo Finance"}, "rows": rows}
+
+
+def fetch_tencent_trend_chart(symbol: str) -> dict[str, Any]:
+    market_suffix = {
+        "SPY": ".AM",
+        "QQQ": ".OQ",
+        "IWM": ".AM",
+        "GLD": ".AM",
+        "DAO": ".N",
+    }.get(symbol, ".OQ")
+    encoded = quote(f"us{symbol}{market_suffix}", safe="-._")
+    request = Request(
+        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={encoded},day,,,130,qfq",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Investment OS; local research)",
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://gu.qq.com/",
+        },
+    )
+    payload = json.loads(urlopen(request, timeout=12).read().decode("utf-8"))
+    if payload.get("code") != 0:
+        raise ValueError("腾讯财经未返回日线数据")
+    instrument = (payload.get("data") or {}).get(encoded) or {}
+    raw_rows = instrument.get("qfqday") or instrument.get("day") or []
+    rows: list[dict[str, float]] = []
+    for raw in raw_rows:
+        if not isinstance(raw, list) or len(raw) < 5:
+            continue
+        try:
+            timestamp = datetime.strptime(str(raw[0]), "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            continue
+        values = [_trend_number(value) for value in (raw[3], raw[4], raw[2])]
+        if all(value is not None and value > 0 for value in values):
+            rows.append({"timestamp": timestamp, "high": values[0], "low": values[1], "close": values[2]})  # type: ignore[list-item]
+    if len(rows) < TREND_MONITOR_MODEL["min_history_days"]:
+        raise ValueError("腾讯财经有效日线少于 60 根")
+    return {"meta": {"provider": "Tencent Finance", "currency": "USD"}, "rows": rows}
+
+
+def fetch_trend_chart(symbol: str) -> dict[str, Any]:
+    try:
+        return fetch_yahoo_trend_chart(symbol)
+    except Exception as yahoo_error:  # noqa: BLE001
+        try:
+            return fetch_tencent_trend_chart(symbol)
+        except Exception as tencent_error:  # noqa: BLE001
+            raise ValueError(f"Yahoo Finance: {yahoo_error}; 腾讯财经: {tencent_error}") from tencent_error
 
 
 def trend_signal_for_rows(rows: list[dict[str, float]], live_price: Any = None) -> dict[str, Any]:
@@ -3364,6 +3412,7 @@ def refresh_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
         universe = trend_monitor_universe(paths)
         records: list[dict[str, Any]] = []
         failures: list[dict[str, str]] = []
+        providers: set[str] = set()
         if not universe:
             raise ValueError("趋势观察范围为空")
         with ThreadPoolExecutor(max_workers=min(8, len(universe))) as executor:
@@ -3373,6 +3422,7 @@ def refresh_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
                 try:
                     chart = job.result()
                     meta = chart["meta"]
+                    providers.add(str(meta.get("provider") or "unknown"))
                     signal = trend_signal_for_rows(chart["rows"], meta.get("regularMarketPrice"))
                     signal["changePct"] = round((signal["price"] / signal["previousClose"] - 1) * 100, 2) if signal["previousClose"] else None
                     records.append({
@@ -3383,6 +3433,8 @@ def refresh_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
                     })
                 except Exception as exc:  # noqa: BLE001
                     failures.append({"symbol": item["symbol"], "message": str(exc)[:180]})
+        if not records:
+            raise ValueError("趋势数据源全部失败：" + "; ".join(f"{item['symbol']} {item['message']}" for item in sorted(failures, key=lambda item: item["symbol"])))
         order = {symbol: index for index, symbol in enumerate(TREND_MONITOR_CORE_SYMBOLS)}
         records.sort(key=lambda item: (not item["isCore"], order.get(item["symbol"], 999), item["symbol"]))
         ranking = sorted(records, key=lambda item: item.get("trendScore") or 0, reverse=True)
@@ -3394,7 +3446,7 @@ def refresh_trend_monitor(paths: dict[str, Path]) -> dict[str, Any]:
             "schema": TREND_MONITOR_SCHEMA,
             "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "cacheStatus": "refreshed",
-            "provider": "Yahoo Finance public chart endpoint",
+            "provider": " / ".join(sorted(providers)),
             "model": TREND_MONITOR_MODEL,
             "summary": {
                 "total": len(records), "yes": counts["YES"], "neutral": counts["NEUTRAL"], "no": counts["NO"],

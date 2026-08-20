@@ -266,8 +266,9 @@ const trendActionLabels = { BUY_HOLD: "强势持有", REBOUND: "反弹观察", H
 
 function trendChartPath(points, key, width, height, padding, min, max) {
   return points.map((point, index) => {
-    const x = padding + (index / Math.max(points.length - 1, 1)) * (width - padding * 2);
-    const y = padding + ((max - Number(point[key])) / Math.max(max - min, 0.01)) * (height - padding * 2);
+    const x = padding.left + (index / Math.max(points.length - 1, 1)) * (width - padding.left - padding.right);
+    const value = Number(point[key]);
+    const y = padding.top + ((max - value) / Math.max(max - min, 0.01)) * (height - padding.top - padding.bottom);
     return `${index ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`;
   }).join(" ");
 }
@@ -276,14 +277,40 @@ function renderTrendChart(item) {
   const points = item.chart || [];
   if (points.length < 2) return `<div class="trend-chart-empty">当前标的暂时没有足够的历史曲线。</div>`;
   const width = 760;
-  const height = 300;
-  const padding = 22;
-  const values = points.flatMap((point) => [point.close, point.ma20, point.ma60, point.upper, point.lower].map(Number));
+  const height = 330;
+  const padding = { top: 22, right: 64, bottom: 40, left: 58 };
+  const values = points.flatMap((point) => [point.close, point.ma20, point.ma60, point.upper, point.lower].map(Number)).filter(Number.isFinite);
+  if (!values.length) return `<div class="trend-chart-empty">当前标的暂时没有可绘制的历史价格。</div>`;
   const min = Math.min(...values);
   const max = Math.max(...values);
+  const range = Math.max(max - min, 0.01);
+  const xAt = (index) => padding.left + (index / Math.max(points.length - 1, 1)) * (width - padding.left - padding.right);
+  const yAt = (value) => padding.top + ((max - Number(value)) / range) * (height - padding.top - padding.bottom);
   const path = (key) => trendChartPath(points, key, width, height, padding, min, max);
   const latest = points[points.length - 1];
-  return `<div class="trend-chart-wrap"><svg class="trend-chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(item.symbol)} 价格、MA20、MA60 和 ATR 缓冲边界趋势图"><path class="trend-chart-bound" d="${path("upper")}"/><path class="trend-chart-bound" d="${path("lower")}"/><path class="trend-chart-line ma60" d="${path("ma60")}"/><path class="trend-chart-line ma20" d="${path("ma20")}"/><path class="trend-chart-line close" d="${path("close")}"/><circle class="trend-chart-dot" cx="${(padding + (width - padding * 2)).toFixed(1)}" cy="${(padding + ((max - Number(latest.close)) / Math.max(max - min, 0.01)) * (height - padding * 2)).toFixed(1)}" r="4"/></svg><div class="trend-chart-axis"><span>近 ${points.length} 个交易日</span><b>最新 ${number(item.price)}</b></div></div>`;
+  const latestX = xAt(points.length - 1);
+  const latestY = yAt(latest.close);
+  const tickCount = 5;
+  const yTicks = Array.from({ length: tickCount }, (_, index) => {
+    const value = max - (range * index / (tickCount - 1));
+    const y = yAt(value);
+    return `<line class="trend-chart-grid-line" x1="${padding.left}" y1="${y.toFixed(1)}" x2="${(width - padding.right).toFixed(1)}" y2="${y.toFixed(1)}"/><text class="trend-chart-axis-label y" x="${padding.left - 10}" y="${(y + 3).toFixed(1)}" text-anchor="end">${escapeHtml(number(value))}</text>`;
+  }).join("");
+  const xTickIndexes = [...new Set([0, Math.floor((points.length - 1) / 3), Math.floor((points.length - 1) * 2 / 3), points.length - 1])];
+  const xTicks = xTickIndexes.map((index) => {
+    const point = points[index];
+    const timestamp = Number(point.timestamp);
+    const storedDate = point.date || point.as_of || point.trading_date;
+    const date = storedDate
+      ? String(storedDate).slice(0, 10)
+      : Number.isFinite(timestamp) ? new Date(timestamp * 1000).toISOString().slice(0, 10) : `第${index + 1}日`;
+    return `<line class="trend-chart-grid-line vertical" x1="${xAt(index).toFixed(1)}" y1="${padding.top}" x2="${xAt(index).toFixed(1)}" y2="${height - padding.bottom}"/><text class="trend-chart-axis-label x" x="${xAt(index).toFixed(1)}" y="${height - 14}" text-anchor="middle">${escapeHtml(date)}</text>`;
+  }).join("");
+  const bandPoints = `${points.map((point, index) => `${xAt(index).toFixed(1)},${yAt(point.upper).toFixed(1)}`).join(" ")} ${points.slice().reverse().map((point, reverseIndex) => { const index = points.length - 1 - reverseIndex; return `${xAt(index).toFixed(1)},${yAt(point.lower).toFixed(1)}`; }).join(" ")}`;
+  const labelWidth = 94;
+  const labelX = Math.min(latestX + 10, width - labelWidth - 6);
+  const labelY = Math.max(padding.top + 14, Math.min(latestY - 8, height - padding.bottom - 8));
+  return `<div class="trend-chart-wrap"><svg class="trend-chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(item.symbol)} 价格、MA20、MA60 和 ATR 缓冲边界趋势图"><g class="trend-chart-grid">${yTicks}${xTicks}</g><path class="trend-chart-band" d="M${bandPoints.replace(/ /, " L")} Z"/><path class="trend-chart-bound" d="${path("upper")}"/><path class="trend-chart-bound" d="${path("lower")}"/><path class="trend-chart-line ma60" d="${path("ma60")}"/><path class="trend-chart-line ma20" d="${path("ma20")}"/><path class="trend-chart-line close" d="${path("close")}"/><line class="trend-chart-latest-line" x1="${latestX.toFixed(1)}" y1="${padding.top}" x2="${latestX.toFixed(1)}" y2="${height - padding.bottom}"/><circle class="trend-chart-dot" cx="${latestX.toFixed(1)}" cy="${latestY.toFixed(1)}" r="4.5"/><g class="trend-chart-latest-label" transform="translate(${labelX.toFixed(1)} ${labelY.toFixed(1)})"><rect width="${labelWidth}" height="22" rx="2"/><text x="8" y="15">最新 ${escapeHtml(number(latest.close))}</text></g></svg><div class="trend-chart-axis"><span>近 ${points.length} 个交易日</span><b>ATR20 ${number(item.atr20)}</b></div></div>`;
 }
 
 function closeTrendDetail() {

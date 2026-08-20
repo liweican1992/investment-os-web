@@ -43,7 +43,7 @@ start_service() {
   cd "$APP_ROOT"
   nohup "$PYTHON" "$APP_ROOT/server.py" \
     --workspace "$WORKSPACE" \
-    --host 127.0.0.1 \
+    --host 0.0.0.0 \
     --port 8766 \
     --firebase-admin-credentials /disk1/liwc/secrets/firebase-adminsdk.json \
     --firebase-web-config /disk1/liwc/secrets/firebase-web-config.json \
