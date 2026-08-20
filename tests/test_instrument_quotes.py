@@ -46,9 +46,85 @@ class InstrumentQuoteTests(unittest.TestCase):
         self.assertEqual(result["quote"]["close"], 190.01)
         self.assertEqual(result["quote"]["provider"], "openbb/yfinance")
 
+    def test_us_equity_falls_back_to_tencent_after_yahoo_failure(self):
+        tencent_quote = {
+            "close": 305.59,
+            "previous_close": 305.93,
+            "change_pct": -0.11,
+            "as_of": "2026-08-17",
+            "provider": "tencent-finance",
+            "name": "苹果",
+        }
+        with mock.patch.object(server, "openbb_us_historical_quote", side_effect=ValueError("OpenBB 404")), \
+             mock.patch.object(server, "yahoo_us_chart_quote", side_effect=ValueError("Yahoo 403")), \
+             mock.patch.object(server, "tencent_us_equity_quote", return_value=tencent_quote) as fetch:
+            quote = server.preferred_us_quote(
+                self.paths,
+                "/api/v1/equity/price/historical",
+                "AAPL",
+            )
+
+        fetch.assert_called_once_with("AAPL")
+        self.assertEqual(quote["close"], 305.59)
+        self.assertEqual(quote["provider"], "tencent-finance")
+        self.assertIn("Yahoo Finance：Yahoo 403", quote["fallback_reason"])
+
+    def test_tencent_us_equity_parser_normalizes_price_pair_and_date(self):
+        payload = 'v_usAAPL="200~苹果~AAPL.OQ~305.59~305.93~306.21~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~2026-08-17 16:00:02~-0.34~-0.11";'
+        with mock.patch.object(server, "tencent_request", return_value=payload):
+            quote = server.tencent_us_equity_quote("AAPL")
+
+        self.assertEqual(quote["name"], "苹果")
+        self.assertEqual(quote["close"], 305.59)
+        self.assertEqual(quote["previous_close"], 305.93)
+        self.assertEqual(quote["as_of"], "2026-08-17")
+        self.assertEqual(quote["provider"], "tencent-finance")
+
     def test_quote_rejects_an_invalid_symbol_before_contacting_a_provider(self):
         with self.assertRaisesRegex(ValueError, "代码格式"):
             server.fetch_instrument_quote(self.paths, "a-share", "not-a-stock")
+
+    def test_tencent_us_index_parser_normalizes_price_pair_and_date(self):
+        payload = 'v_usINX="200~标普500~.INX~7745.06~7785.76~7790.68~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~2026-08-17 16:42:27~-40.70~-0.52";'
+        with mock.patch.object(server, "tencent_request", return_value=payload):
+            quote = server.tencent_us_index_quote("usINX")
+
+        self.assertEqual(quote["provider"], "tencent-finance")
+        self.assertEqual(quote["name"], "标普500")
+        self.assertEqual(quote["close"], 7745.06)
+        self.assertEqual(quote["previous_close"], 7785.76)
+        self.assertEqual(quote["as_of"], "2026-08-17")
+        self.assertEqual(quote["change_pct"], -0.52)
+
+    def test_us_index_falls_back_to_tencent_after_openbb_and_yahoo_failure(self):
+        tencent_quote = {
+            "close": 7745.06,
+            "previous_close": 7785.76,
+            "change_pct": -0.52,
+            "as_of": "2026-08-17",
+            "provider": "tencent-finance",
+            "name": "标普500",
+        }
+        with mock.patch.object(server, "openbb_us_historical_quote", side_effect=ValueError("OpenBB yfinance 403")), \
+             mock.patch.object(server, "yahoo_us_chart_quote", side_effect=ValueError("HTTP Error 403: Forbidden")), \
+             mock.patch.object(server, "tencent_us_index_quote", return_value=tencent_quote) as fetch:
+            quote = server.preferred_us_index_quote(self.paths, "^GSPC")
+
+        fetch.assert_called_once_with("usINX")
+        self.assertEqual(quote["provider"], "tencent-finance")
+        self.assertIn("OpenBB：OpenBB yfinance 403", quote["fallback_reason"])
+        self.assertIn("Yahoo Finance：HTTP Error 403: Forbidden", quote["fallback_reason"])
+
+    def test_us_index_snapshot_surfaces_tencent_fallback_reason(self):
+        quote = {"close": 100.0, "previous_close": 99.0, "change_pct": 1.01, "provider": "tencent-finance", "fallback_reason": "Yahoo Finance：HTTP Error 403"}
+        with mock.patch.object(server, "preferred_us_index_quote", side_effect=lambda *_: dict(quote)):
+            snapshot = server.fetch_us_market_indexes(self.paths)
+
+        self.assertEqual(snapshot["provider"], "tencent-finance")
+        self.assertEqual(len(snapshot["indexes"]), 4)
+        self.assertTrue(all(item["provider"] == "tencent-finance" for item in snapshot["indexes"].values()))
+        self.assertEqual(len(snapshot["fallbacks"]), 4)
+        self.assertIn("Yahoo Finance：HTTP Error 403", snapshot["fallbacks"][0])
 
     def test_yahoo_quote_as_of_tracks_last_valid_close_when_series_contains_null(self):
         timestamps = [

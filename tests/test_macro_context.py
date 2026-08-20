@@ -103,21 +103,118 @@ class MacroContextTests(unittest.TestCase):
         self.assertAlmostEqual(parsed["us10y"]["change"], -0.02)
         self.assertEqual(parsed["us10y"]["as_of"], "2026-08-11")
 
-    def test_market_indicators_do_not_use_refresh_time_as_data_date(self):
-        quote = {
-            "close": 100.0,
-            "previous_close": 99.0,
-            "change_pct": 1.01,
-            "provider": "test-provider",
+    def test_cboe_vix_csv_uses_last_two_valid_closes(self):
+        quote = server.parse_cboe_vix_history_csv(
+            "DATE,OPEN,HIGH,LOW,CLOSE\n"
+            "2026-08-10,18.0,19.0,17.0,18.5\n"
+            "2026-08-11,18.5,20.0,18.0,.\n"
+            "2026-08-12,19.0,20.0,18.0,19.25\n"
+        )
+
+        self.assertEqual(quote["provider"], "cboe")
+        self.assertEqual(quote["close"], 19.25)
+        self.assertEqual(quote["previous_close"], 18.5)
+        self.assertEqual(quote["as_of"], "2026-08-12")
+        self.assertEqual(quote["change_pct"], 4.05)
+
+    def test_frankfurter_usd_cny_uses_adjacent_business_days(self):
+        quote = server.parse_frankfurter_usd_cny({
+            "rates": {
+                "2026-08-10": {"CNY": 7.18},
+                "2026-08-11": {"CNY": None},
+                "2026-08-12": {"CNY": 7.2},
+            }
+        })
+
+        self.assertEqual(quote["provider"], "frankfurter")
+        self.assertEqual(quote["close"], 7.2)
+        self.assertEqual(quote["previous_close"], 7.18)
+        self.assertEqual(quote["as_of"], "2026-08-12")
+
+    def test_frankfurter_dxy_calculates_official_currency_basket(self):
+        payload = {
+            "rates": {
+                "2026-08-11": {"EUR": 0.86, "JPY": 158.0, "GBP": 0.74, "CAD": 1.38, "SEK": 9.45, "CHF": 0.81},
+                "2026-08-12": {"EUR": 0.87, "JPY": 159.0, "GBP": 0.75, "CAD": 1.39, "SEK": 9.5, "CHF": 0.82},
+            }
+        }
+
+        quote = server.parse_frankfurter_dxy(payload)
+
+        self.assertEqual(quote["provider"], "frankfurter-dxy-calculated")
+        self.assertEqual(quote["as_of"], "2026-08-12")
+        self.assertGreater(quote["close"], 0)
+        self.assertGreater(quote["previous_close"], 0)
+
+    def test_dxy_falls_back_to_frankfurter_when_openbb_and_yahoo_fail(self):
+        calculated = {
+            "close": 99.8,
+            "previous_close": 99.5,
+            "change_pct": 0.3,
+            "provider": "frankfurter-dxy-calculated",
+            "as_of": "2026-08-12",
+        }
+        with patch.object(server, "openbb_us_historical_quote", side_effect=ValueError("404")), \
+             patch.object(server, "yahoo_us_chart_quote", side_effect=ValueError("403")), \
+             patch.object(server, "fetch_frankfurter_dxy_quote", return_value=calculated):
+            quote = server.preferred_us_quote(self.paths, "/api/v1/index/price/historical", "DX-Y.NYB")
+
+        self.assertEqual(quote["provider"], "frankfurter-dxy-calculated")
+        self.assertIn("OpenBB：404", quote["fallback_reason"])
+        self.assertIn("Yahoo Finance：403", quote["fallback_reason"])
+
+    def test_tencent_futures_parser_uses_previous_settlement(self):
+        payload = 'v_hf_GC="4452.58,-0.47,4452.70,4453.10,4493.10,4450.00,10:52:03,4473.70,4473.40,0,2,2,2026-08-18,纽约黄金";'
+        with patch.object(server, "tencent_request", return_value=payload):
+            quote = server.tencent_futures_quote("hf_GC")
+
+        self.assertEqual(quote["provider"], "tencent-futures")
+        self.assertEqual(quote["close"], 4452.58)
+        self.assertEqual(quote["previous_close"], 4473.70)
+        self.assertEqual(quote["as_of"], "2026-08-18")
+
+    def test_macro_indicators_use_dedicated_providers_and_keep_dates(self):
+        quote = {"close": 100.0, "previous_close": 99.0, "change_pct": 1.01, "provider": "openbb/yfinance"}
+        dedicated = {
+            "vix": {"close": 19.25, "previous_close": 18.5, "change_pct": 4.05, "as_of": "2026-08-12", "provider": "cboe"},
+            "cny": {"close": 7.2, "previous_close": 7.18, "change_pct": 0.28, "as_of": "2026-08-12", "provider": "frankfurter"},
+            "gold": {"close": 2400.0, "previous_close": 2390.0, "change_pct": 0.42, "as_of": "2026-08-12", "provider": "tencent-futures"},
+            "wti": {"close": 75.0, "previous_close": 74.0, "change_pct": 1.35, "as_of": "2026-08-12", "provider": "tencent-futures"},
         }
         with patch.object(server, "fetch_eastmoney_treasury_yield", return_value={}), \
+             patch.object(server, "fetch_cboe_vix_quote", return_value=dedicated["vix"]), \
+             patch.object(server, "fetch_frankfurter_usd_cny_quote", return_value=dedicated["cny"]), \
+             patch.object(server, "tencent_futures_quote", side_effect=[dedicated["gold"], dedicated["wti"]]), \
              patch.object(server, "preferred_us_quote", return_value=quote), \
              patch.object(server, "now", return_value="2099-01-02 03:04:05 UTC"):
             updates = server.fetch_macro_indicators(self.paths)
 
-        for key in ("vix", "dxy", "cny", "gold", "wti"):
+        self.assertEqual(updates["vix"]["provider"], "cboe")
+        self.assertEqual(updates["cny"]["provider"], "frankfurter")
+        self.assertEqual(updates["gold"]["provider"], "tencent-futures")
+        self.assertEqual(updates["wti"]["provider"], "tencent-futures")
+        self.assertEqual(updates["dxy"]["provider"], "openbb/yfinance")
+        self.assertEqual(updates["dxy"]["value"], 100.0)
+        self.assertEqual(updates["dxy"]["status"], "valid")
+        for key in ("vix", "cny", "gold", "wti"):
             with self.subTest(key=key):
-                self.assertIsNone(updates[key]["as_of"])
+                self.assertEqual(updates[key]["as_of"], "2026-08-12")
+
+    def test_macro_dedicated_provider_failure_keeps_missing_error_semantics(self):
+        with patch.object(server, "fetch_eastmoney_treasury_yield", return_value={}), \
+             patch.object(server, "fetch_cboe_vix_quote", side_effect=ValueError("Cboe unavailable")), \
+             patch.object(server, "fetch_frankfurter_usd_cny_quote", side_effect=ValueError("Frankfurter unavailable")), \
+             patch.object(server, "tencent_futures_quote", side_effect=ValueError("Tencent unavailable")), \
+             patch.object(server, "preferred_us_quote", side_effect=ValueError("Yahoo unavailable")):
+            updates = server.fetch_macro_indicators(self.paths)
+
+        self.assertEqual(updates["vix"]["status"], "missing")
+        self.assertEqual(updates["vix"]["error"], "Cboe unavailable")
+        self.assertIsNone(updates["vix"]["value"])
+        self.assertEqual(updates["gold"]["error"], "Tencent unavailable")
+        self.assertEqual(updates["dxy"]["status"], "missing")
+        self.assertEqual(updates["dxy"]["error"], "Yahoo unavailable")
+        self.assertIsNone(updates["dxy"]["value"])
 
     def test_macro_headline_uses_thresholds_and_excludes_spread_from_headline(self):
         indicators = {

@@ -28,5 +28,23 @@ class InstrumentSearchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "手动填写"):
                 server.search_instruments("a-share", "工商银行")
 
+    def test_us_search_uses_tencent_when_yahoo_returns_403(self):
+        response = FakeResponse('v_hint="us~aapl.oq~\\u82f9\\u679c~pg~GP^hk~09988~\\u963f\\u91cc~alibaba~GP"')
+        forbidden = URLError("HTTP Error 403: Forbidden")
+        with mock.patch.object(server, "urlopen", side_effect=[forbidden, response]):
+            result = server.search_instruments("us", "AAPL")
+
+        self.assertEqual(result["provider"], "tencent")
+        self.assertEqual(result["results"], [{"symbol": "AAPL", "name": "苹果", "exchange": "US", "provider": "tencent"}])
+        self.assertIn("已切换至腾讯", result["fallback"])
+
+    def test_us_tencent_search_strips_exchange_suffix_and_deduplicates(self):
+        response = FakeResponse('v_hint="us~msft.oq~Microsoft~microsoft~GP^us~msft.oq~Microsoft~microsoft~GP"')
+        with mock.patch.object(server, "urlopen", return_value=response):
+            results = server.search_us_tencent("Microsoft")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["symbol"], "MSFT")
+
 
 if __name__ == "__main__": unittest.main()

@@ -27,6 +27,8 @@ vm.runInNewContext([
   'const escapeHtml = (value = "") => String(value);',
   'const number = (value) => new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(Number(value || 0));',
   'const signedPercent = (value) => { const numeric = Number(value); if (!Number.isFinite(numeric)) return "—"; return `${numeric > 0 ? "+" : ""}${numeric.toFixed(2)}%`; };',
+  'const providerLabel = (provider) => provider ? "公开数据来源" : "来源未记录";',
+  'const userFacingNotices = (items, tone) => (items || []).map(() => `<li class="${tone}">${tone === "error" ? "部分必要数据尚未准备好，请稍后重试。" : "部分数据暂未获取，分析会按现有数据继续。"}</li>`).join("");',
   preflightFactsSource,
   "globalThis.preflightFacts = preflightFacts;",
 ].join("\n"), context);

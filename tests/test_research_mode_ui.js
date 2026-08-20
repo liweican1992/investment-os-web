@@ -58,3 +58,7 @@ assert.match(source, /title="\$\{escapeHtml\(analysisTitle\(record\)\)\} 报告"
 console.log("research mode UI tests passed");
 assert.match(source, /userVisibleAnalysisLabel\(payload\)/, "预检弹窗必须显示具体研究方式");
 assert.match(source, /researchModeLabel\(\{ \.\.\.payload, research_mode_label: preflight\.research_mode_label/, "预检弹窗必须使用统一的研究方式显示标签");
+assert.match(source, /payload\.analysis_type === "research" && !payload\.research_bundle_id/, "研究任务首次预检必须仅在没有数据包时准备研究数据");
+assert.match(source, /prepareResearchData \? \{ prepare_research_data: true \} : \{\}/, "研究预检请求必须携带 prepare_research_data:true");
+assert.match(source, /preflight\.research_data\?\.id\) payload\.research_bundle_id = preflight\.research_data\.id/, "预检完成后必须把研究数据包 ID 写回分析 payload");
+assert.match(source, /api\("\/api\/analyze", \{ method: "POST", body: JSON\.stringify\(payload\) \}\)/, "确认分析时必须发送保留数据包 ID 的同一 payload");
