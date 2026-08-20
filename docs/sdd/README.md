@@ -38,9 +38,9 @@
 
 ## 当前迭代
 
-- 基线版本：`v0.6.7`
-- 本地分发基础：`DIST-01`，计划见 [2026-07-30-local-distribution-foundation.md](../plans/2026-07-30-local-distribution-foundation.md)
-- 下一产品主题：研究记忆中枢（`RM-01` 至 `RM-06`）
+- 基线版本：`v0.8.1`
+- 本地分发基础：`DIST-01` 已于 v0.7.1 验收，计划见 [2026-07-30-local-distribution-foundation.md](../plans/2026-07-30-local-distribution-foundation.md)
+- 当前产品主题：研究记忆中枢（`RM-01` 至 `RM-06`），其中 `RM-01`／`RM-02`／`RM-04` 为 `partial`，缺口见 [backlog.md](backlog.md) 的「未闭合项说明」
 - 实施计划：[2026-07-30-research-memory-hub.md](../plans/2026-07-30-research-memory-hub.md)
 - 云端前置决策：[ADR-0001](decisions/ADR-0001-portable-core-and-isolated-execution.md)
-- 同事云端部署草案：[ADR-0002](decisions/ADR-0002-colleague-cloud-hosting.md)
+- 同事云端部署草案：[ADR-0002](decisions/ADR-0002-colleague-cloud-hosting.md)（Proposed，6 项 Open Decisions 未收敛）
