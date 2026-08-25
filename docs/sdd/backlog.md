@@ -11,6 +11,10 @@
 | DIST-02 | 内置投研 Skill 包、可审计安装器与网页晨报契约 | P0 | v0.6.12 | verified | DIST-01、MB-01 |
 | OPS-01 | 本机 Codex 双 worker 分析执行与可配置并发上限 | P1 | v0.6.14 | verified | AnalysisJob 档案隔离 |
 | OPS-02 | 深度研究独立超时与超时前执行日志保留 | P1 | v0.8.0 | verified | OPS-01、分析归档 |
+| AX-01 | 可替换 AnalysisExecutor、CLI 等价适配器与 Fake 执行器 | P0 | v0.9 | verified | OPS-01、OPS-02、ADR-0003 |
+| AX-02 | 统一执行事件、增量读取与运行中取消 | P1 | v0.9 | partial | AX-01 |
+| AX-03 | Codex SDK 灰度、CLI 回退与 Python 3.11 运行时验证 | P1 | v0.9 | partial | AX-01、AX-02 |
+| QA-01 | 只读大模型问答、白名单工具与分析任务委派 | P1 | v0.9 | partial | AX-01、RM-01、RM-02、ADR-0003 |
 | DL-01 | 全功能数据联动、稳定 ID 与可追溯引用链 | P0 | v0.7 | confirmed | 工作区对象契约 |
 | MD-01 | 可追溯行情源适配器：OpenBB 优先、Yahoo 降级 | P1 | v0.6.9 | verified | OpenBB 本机 API、行情快照契约 |
 | MC-01 | 首页宏观温度板与可冻结宏观快照（本地缓存、显式刷新、缺失／过期状态） | P1 | v0.8.0 | verified | 行情快照契约、DL-01 |
@@ -43,6 +47,8 @@
 | RM-01 | 标的档案页、分析历史关联、canonical symbol 解析已交付（v0.6.10／v0.6.13／v0.8.0 修复关联范围） | `research-memory/` 仅在 `server.py` 声明目录常量，实施计划要求的 `rebuild_instrument_index()` 与可重建索引尚未实现 |
 | RM-02 | 服务端已读取并校验 `insights.json` 的 `parse_status`（`server.py`） | 洞见 schema 未写入架构规格；解析失败降级路径与网页呈现未走验收；无专项测试 |
 | RM-04 | 任务归档已写入 `context_manifest`（`server.py`） | 用户可见、可选择的上下文装配 UI 未交付；PRD 验收条件未逐条走查 |
+| AX-02 | `execution-events.jsonl`、增量事件 API、轻量进度 UI、排队/运行中取消与重启恢复已部署 vm04；专项测试、隔离 HTTP 取消流程和生产页面走查通过 | 待 Git 提交、版本与发布记录闭合后标记 `verified` |
+| AX-03 | SDK 执行器、真实 0.147.0 API 适配、严格回退、事件/取消/脱敏、`execution.json` 身份和 vm04 四道切换门禁已实现；候选、无密钥 `per-user-sdk-contract`、回环影子服务和应用备份门禁均通过，vm04 已切换 Python 3.11.16；登录用户 discipline-draft canary 由 `codex-sdk 0.147.0` 完成并生成有效五项草案，未自动采用 | 默认执行器仍为 CLI，SDK 仅灰度 discipline-draft；待用户最终验收及 Git 提交、版本与发布记录闭合后标记 `verified` |
 
 ## 完成定义
 

@@ -1,0 +1,3 @@
+# M3 candidate runtime only. Keep the production Python 3.9 + CLI path free of
+# this optional dependency until the vm04 validation gate has passed.
+openai-codex==0.147.0

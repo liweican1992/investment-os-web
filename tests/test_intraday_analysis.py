@@ -72,7 +72,11 @@ class IntradayAnalysisTests(unittest.TestCase):
                 {"symbol": "601939", "name": "建设银行", "quantity": 100, "cost": 9.5, "intraday_plan": "10.20–10.35 仅观察；收回 10.50 再验证"},
                 {"symbol": "512760", "name": "芯片ETF", "quantity": 200, "cost": 0},
             ],
-            "watchlist": [{"symbol": "600660", "name": "福耀玻璃", "entry_condition": "49–52", "pause_condition": "中报前不动"}],
+            "watchlist": [{
+                "symbol": "600660", "name": "福耀玻璃",
+                "entry_condition": "49–52", "pause_condition": "中报前不动",
+                "intraday_plan": "49.50–50.50 观察首笔；跌破 48.80 暂停",
+            }],
             "last_quote_refresh": {
                 "fetched_at": "2026-08-03 11:06:00 CST",
                 "provider": "sina",
@@ -93,6 +97,7 @@ class IntradayAnalysisTests(unittest.TestCase):
         self.assertEqual(action["positions"][0]["low"], 10.26)
         self.assertEqual(action["positions"][1]["intraday_plan"], "")
         self.assertEqual(action["watchlist"][0]["entry_condition"], "49–52")
+        self.assertEqual(action["watchlist"][0]["intraday_plan"], "49.50–50.50 观察首笔；跌破 48.80 暂停")
 
 
 if __name__ == "__main__":

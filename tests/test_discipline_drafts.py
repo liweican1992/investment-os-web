@@ -24,17 +24,18 @@ class DisciplineDraftTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def create_draft_run(self, run_id="draft-001"):
+    def create_draft_run(self, run_id="draft-001", symbol="601939", name="建设银行"):
         run_dir = self.paths["analyses"] / "2026-08-03" / run_id
+        instrument_key = f"a-share:{symbol}"
         record = {
             "id": run_id, "market": "a-share", "analysis_type": "discipline-draft", "status": "completed",
-            "created_at": "2026-08-03 12:00:00 CST", "instrument_key": "a-share:601939",
-            "discipline_draft_requested": True, "target": "601939 / 建设银行",
+            "created_at": "2026-08-03 12:00:00 CST", "instrument_key": instrument_key,
+            "discipline_draft_requested": True, "target": f"{symbol} / {name}",
         }
         server.write_json(run_dir / "record.json", record)
         server.write_json(run_dir / "discipline-draft.json", {
             "schema": server.DISCIPLINE_DRAFT_SCHEMA,
-            "instrument_key": "a-share:601939",
+            "instrument_key": instrument_key,
             "analysis_id": run_id,
             "generated_at": "2026-08-03 12:05:00 CST",
             "proposed_intraday_plan": "仅在收盘确认后复核；盘中不因单日波动改变仓位。",
@@ -44,6 +45,18 @@ class DisciplineDraftTests(unittest.TestCase):
             "source_refs": ["https://example.com/source"],
         })
         return run_dir
+
+    def add_price_action_card(self, run_dir):
+        document = server.read_json(run_dir / "discipline-draft.json", {})
+        document["action_card_format"] = "price-zones-v1"
+        document["action_card"] = [
+            {"key": "hold", "price_zone": "49.00–52.00", "rule": "保持观察，不因盘中单日波动自动建仓。"},
+            {"key": "add", "price_zone": "47.50–49.00", "rule": "仅在安全边际与基本面条件同时满足时复核首笔建仓。"},
+            {"key": "reduce", "price_zone": "58.00–60.00", "rule": "建仓后仅在估值或仓位过重时复核减仓。"},
+            {"key": "pause", "price_zone": "收盘跌破 46.80", "rule": "暂停新增风险暴露，重审基本面与原研究假设。"},
+            {"key": "close_validation", "price_zone": "收回 49.20", "rule": "收盘站回验证线后，再核对量能与公开披露。"},
+        ]
+        server.write_json(run_dir / "discipline-draft.json", document)
 
     def test_detail_exposes_valid_draft_without_changing_current_plan(self):
         self.create_draft_run()
@@ -78,6 +91,54 @@ class DisciplineDraftTests(unittest.TestCase):
         self.assertIn("收盘确认", adopted["intraday_plan"])
         self.assertEqual(position["intraday_plan"], adopted["intraday_plan"])
         self.assertEqual(position["intraday_plan_versions"][-1]["source"], {"kind": "discipline-draft", "analysis_id": "draft-001"})
+
+    def test_watchlist_stock_can_generate_and_adopt_entry_discipline_without_creating_position(self):
+        server.write_json(self.paths["watchlists"] / "a-share.yaml", {
+            "market": "a-share",
+            "items": [{
+                "symbol": "600660", "name": "福耀玻璃",
+                "entry_condition": "49–52", "pause_condition": "中报前不动",
+            }],
+        })
+        self.create_draft_run("draft-watch", "600660", "福耀玻璃")
+        portfolio_before = server.read_json(self.paths["portfolios"] / "a-share.yaml", {})
+
+        detail = server.instrument_detail(self.paths, "a-share", "600660")
+        adopted = server.apply_discipline_draft(self.paths, "a-share", "600660", "draft-watch")
+        portfolio_after = server.read_json(self.paths["portfolios"] / "a-share.yaml", {})
+        watchlist = server.read_json(self.paths["watchlists"] / "a-share.yaml", {})
+
+        self.assertIsNone(detail["position"])
+        self.assertIsNotNone(detail["watch"])
+        self.assertTrue(detail["discipline"]["can_generate"])
+        self.assertTrue(detail["discipline"]["watch_mode"])
+        self.assertEqual(adopted["scope"], "watchlist")
+        self.assertEqual(watchlist["items"][0]["intraday_plan"], adopted["intraday_plan"])
+        self.assertEqual(watchlist["items"][0]["entry_condition"], "49–52")
+        self.assertEqual(watchlist["items"][0]["pause_condition"], "中报前不动")
+        self.assertEqual(adopted["filled_conditions"], {})
+        self.assertEqual(portfolio_after, portfolio_before)
+
+    def test_watchlist_adoption_fills_empty_entry_and_pause_conditions_from_action_card(self):
+        server.write_json(self.paths["watchlists"] / "a-share.yaml", {
+            "market": "a-share",
+            "items": [{
+                "symbol": "600660", "name": "福耀玻璃", "thesis": "玻璃业务长期跟踪",
+                "entry_condition": "", "pause_condition": "",
+            }],
+        })
+        run_dir = self.create_draft_run("draft-watch-card", "600660", "福耀玻璃")
+        self.add_price_action_card(run_dir)
+
+        adopted = server.apply_discipline_draft(self.paths, "a-share", "600660", "draft-watch-card")
+        watch = server.read_json(self.paths["watchlists"] / "a-share.yaml", {})["items"][0]
+
+        self.assertEqual(watch["thesis"], "玻璃业务长期跟踪")
+        self.assertIn("首笔建仓观察｜47.50–49.00", watch["entry_condition"])
+        self.assertIn("收盘验证｜收回 49.20", watch["entry_condition"])
+        self.assertIn("暂停／重审｜收盘跌破 46.80", watch["pause_condition"])
+        self.assertEqual(adopted["filled_conditions"]["entry_condition"], watch["entry_condition"])
+        self.assertEqual(adopted["filled_conditions"]["pause_condition"], watch["pause_condition"])
 
     def test_validator_strips_model_status_prefix_from_adoptable_plan(self):
         run_dir = self.create_draft_run("draft-prefixed")

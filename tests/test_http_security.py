@@ -15,6 +15,18 @@ from unittest.mock import patch
 APP_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP_ROOT))
 import server  # noqa: E402
+from conversation_service import ConversationError, ConversationManager, FakeConversationRunner  # noqa: E402
+
+
+class FailThenSuccessRunner:
+    def __init__(self):
+        self.outcomes = [ConversationError("测试失败"), "重试成功"]
+
+    def run(self, *, prompt, workspace, environment, model, cancelled):
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
 
 class HttpSecurityTests(unittest.TestCase):
@@ -22,6 +34,8 @@ class HttpSecurityTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.workspace = Path(self.temporary.name) / "workspace"
         server.ensure_workspace(self.workspace)
+        self.original_conversation_manager = server.CONVERSATION_MANAGER
+        server.CONVERSATION_MANAGER = ConversationManager(FakeConversationRunner("HTTP 测试回答"))
         self.http_server = server.create_http_server(self.workspace, "127.0.0.1", 0)
         self.thread = threading.Thread(target=self.http_server.serve_forever, daemon=True)
         self.thread.start()
@@ -32,6 +46,7 @@ class HttpSecurityTests(unittest.TestCase):
         self.http_server.shutdown()
         self.thread.join(timeout=5)
         self.http_server.server_close()
+        server.CONVERSATION_MANAGER = self.original_conversation_manager
         self.temporary.cleanup()
 
     def test_health_endpoint_works_on_ephemeral_server(self):
@@ -40,6 +55,135 @@ class HttpSecurityTests(unittest.TestCase):
 
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["status"], "ok")
+
+    def test_conversation_lifecycle_isolated_and_cancellable(self):
+        status, _, body = self.json_request("/api/conversations", {"title": "组合问答"})
+        self.assertEqual(status, 201)
+        conversation = json.loads(body)["conversation"]
+        conversation_id = conversation["id"]
+        status, _, body = self.request(f"/api/conversations/{conversation_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["conversation"]["id"], conversation_id)
+        status, _, body = self.json_request(
+            f"/api/conversations/{conversation_id}/messages",
+            {"content": "请给出一个测试回答", "model": "gpt-5.6-terra"},
+        )
+        self.assertEqual(status, 202)
+        for _ in range(50):
+            status, _, body = self.request(f"/api/conversations/{conversation_id}")
+            record = json.loads(body)["conversation"]
+            if record["status"] == "completed":
+                break
+            time.sleep(0.01)
+        self.assertEqual(record["messages"][-1]["content"], "HTTP 测试回答")
+        self.assertNotIn("COMPANY_API_KEY", body.decode("utf-8"))
+        context_path = self.workspace / "conversations" / conversation_id / "context.json"
+        self.assertTrue(context_path.is_file())
+        context_text = context_path.read_text(encoding="utf-8")
+        self.assertIn("conversation-context-v1", context_text)
+        self.assertIn("current_discipline", context_text)
+        self.assertNotIn("COMPANY_API_KEY", context_text)
+
+    def test_conversation_archive_restore_retry_and_busy_archive_guard(self):
+        status, _, body = self.json_request("/api/conversations", {"title": "可归档问答"})
+        self.assertEqual(status, 201)
+        conversation_id = json.loads(body)["conversation"]["id"]
+
+        status, _, body = self.json_request(f"/api/conversations/{conversation_id}/archive", {})
+        self.assertEqual(status, 200)
+        archived = json.loads(body)["conversation"]
+        self.assertTrue(archived["archived"])
+        self.assertEqual(archived["status"], "idle")
+
+        status, _, body = self.request("/api/conversations")
+        self.assertEqual(status, 200)
+        self.assertNotIn(conversation_id, {item["id"] for item in json.loads(body)["items"]})
+        status, _, body = self.request("/api/conversations?archived=true")
+        self.assertEqual(status, 200)
+        self.assertIn(conversation_id, {item["id"] for item in json.loads(body)["items"]})
+
+        status, _, body = self.json_request(
+            f"/api/conversations/{conversation_id}/messages",
+            {"content": "归档期间不可发送", "model": "gpt-5.6-terra"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("只读", body.decode("utf-8"))
+
+        status, _, body = self.json_request(f"/api/conversations/{conversation_id}/restore", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["conversation"]["archived"])
+        status, _, body = self.json_request(
+            f"/api/conversations/{conversation_id}/messages",
+            {"content": "恢复后发送问题", "model": "gpt-5.6-terra"},
+        )
+        self.assertEqual(status, 202)
+        for _ in range(50):
+            status, _, body = self.request(f"/api/conversations/{conversation_id}")
+            record = json.loads(body)["conversation"]
+            if record["status"] == "completed":
+                break
+            time.sleep(0.01)
+        self.assertEqual(record["status"], "completed")
+        status, _, body = self.json_request(f"/api/conversations/{conversation_id}/archive", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["conversation"]["status"], "completed")
+        self.assertEqual(len(json.loads(body)["conversation"]["messages"]), 2)
+
+        original_manager = server.CONVERSATION_MANAGER
+        server.CONVERSATION_MANAGER = ConversationManager(FakeConversationRunner("慢回答", delay=0.2))
+        try:
+            status, _, body = self.json_request("/api/conversations", {"title": "运行中不可归档"})
+            self.assertEqual(status, 201)
+            busy_id = json.loads(body)["conversation"]["id"]
+            status, _, _ = self.json_request(
+                f"/api/conversations/{busy_id}/messages",
+                {"content": "等待取消", "model": "gpt-5.6-terra"},
+            )
+            self.assertEqual(status, 202)
+            status, _, body = self.json_request(f"/api/conversations/{busy_id}/archive", {})
+            self.assertEqual(status, 400)
+            self.assertIn("不可归档", body.decode("utf-8"))
+            status, _, _ = self.json_request(f"/api/conversations/{busy_id}/cancel", {})
+            self.assertEqual(status, 200)
+        finally:
+            server.CONVERSATION_MANAGER = original_manager
+
+    def test_conversation_retry_endpoint_reuses_user_message(self):
+        original_manager = server.CONVERSATION_MANAGER
+        server.CONVERSATION_MANAGER = ConversationManager(FailThenSuccessRunner())
+        try:
+            status, _, body = self.json_request("/api/conversations", {"title": "失败可重试"})
+            self.assertEqual(status, 201)
+            conversation_id = json.loads(body)["conversation"]["id"]
+            status, _, _ = self.json_request(
+                f"/api/conversations/{conversation_id}/messages",
+                {"content": "原始问题", "model": "gpt-5.6-terra"},
+            )
+            self.assertEqual(status, 202)
+            for _ in range(50):
+                status, _, body = self.request(f"/api/conversations/{conversation_id}")
+                record = json.loads(body)["conversation"]
+                if record["status"] == "failed":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["attempt_count"], 1)
+            status, _, body = self.json_request(
+                f"/api/conversations/{conversation_id}/retry",
+                {"model": "gpt-5.6-terra"},
+            )
+            self.assertEqual(status, 202)
+            self.assertEqual(json.loads(body)["conversation"]["attempt_count"], 2)
+            for _ in range(50):
+                status, _, body = self.request(f"/api/conversations/{conversation_id}")
+                record = json.loads(body)["conversation"]
+                if record["status"] == "completed":
+                    break
+                time.sleep(0.01)
+            self.assertEqual([item["role"] for item in record["messages"]], ["user", "assistant"])
+            self.assertEqual(record["messages"][0]["content"], "原始问题")
+        finally:
+            server.CONVERSATION_MANAGER = original_manager
 
     def request(self, path, method="GET", headers=None, data=None):
         request = Request(f"{self.base_url}{path}", method=method, headers=headers or {}, data=data)
@@ -98,6 +242,8 @@ class HttpSecurityTests(unittest.TestCase):
             "/market-snapshot.css": "text/css",
             "/macro-context.css": "text/css",
             "/trend-monitor.css": "text/css",
+            "/conversation.css": "text/css",
+            "/conversation-guardrail.css": "text/css",
         }
         for path, content_type in expected_types.items():
             with self.subTest(path=path):

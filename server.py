@@ -21,6 +21,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -30,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -46,6 +47,26 @@ from auth import (
     SessionEntry,
     SESSION_COOKIE_NAME,
     UserWorkspaceRegistry,
+)
+from analysis_executor import (
+    AnalysisExecutor,
+    AnalysisExecutorRouter,
+    CodexSdkExecutor,
+    ExecutionSpec,
+    FakeAnalysisExecutor,
+    LocalCodexCliExecutor,
+    append_execution_event,
+    create_execution_event,
+    read_execution_events,
+    redact_execution_text,
+    validate_execution_event,
+)
+from conversation_service import (
+    ConversationError,
+    ConversationManager,
+    create_conversation,
+    get_conversation,
+    list_conversations,
 )
 
 
@@ -68,6 +89,8 @@ PUBLIC_ASSETS = {
     "/auth.css": (APP_ROOT / "auth.css", "text/css; charset=utf-8"),
     "/macro-context.css": (APP_ROOT / "macro-context.css", "text/css; charset=utf-8"),
     "/trend-monitor.css": (APP_ROOT / "trend-monitor.css", "text/css; charset=utf-8"),
+    "/conversation.css": (APP_ROOT / "conversation.css", "text/css; charset=utf-8"),
+    "/conversation-guardrail.css": (APP_ROOT / "conversation-guardrail.css", "text/css; charset=utf-8"),
     "/report-links.css": (APP_ROOT / "report-links.css", "text/css; charset=utf-8"),
     "/market-snapshot.css": (APP_ROOT / "market-snapshot.css", "text/css; charset=utf-8"),
 }
@@ -119,12 +142,19 @@ ANALYSIS_QUEUE: queue.Queue[tuple[dict[str, Path], Path]] = queue.Queue()
 ANALYSIS_WORKER_STARTED = False
 ANALYSIS_WORKER_LOCK = threading.Lock()
 ANALYSIS_WORKER_COUNT = 0
+ACTIVE_ANALYSES: dict[tuple[str, str], threading.Event] = {}
+ACTIVE_ANALYSES_LOCK = threading.Lock()
+CONVERSATION_MANAGER = ConversationManager()
 DEFAULT_ANALYSIS_CONCURRENCY = 2
 MAX_ANALYSIS_CONCURRENCY = 4
 DEFAULT_DEEP_RESEARCH_TIMEOUT_SECONDS = 3600
 DEFAULT_STANDARD_ANALYSIS_TIMEOUT_SECONDS = 1800
 DEEP_RESEARCH_TIMEOUT_ENV = "INVESTMENT_OS_DEEP_RESEARCH_TIMEOUT_SECONDS"
 STANDARD_ANALYSIS_TIMEOUT_ENV = "INVESTMENT_OS_ANALYSIS_TIMEOUT_SECONDS"
+ANALYSIS_EXECUTOR_ENV = "INVESTMENT_OS_ANALYSIS_EXECUTOR"
+SDK_ANALYSIS_TYPES_ENV = "INVESTMENT_OS_SDK_ANALYSIS_TYPES"
+SDK_ANALYSIS_TYPE_ALLOWLIST = frozenset({"discipline-draft"})
+FAKE_ANALYSIS_SCENARIO_ENV = "INVESTMENT_OS_FAKE_ANALYSIS_SCENARIO"
 MACRO_CONTEXT_SCHEMA = "investment-os/macro-context-v1"
 MACRO_INDICATOR_KEYS = ("us10y", "us10y2y", "cn10y", "vix", "dxy", "cny", "gold", "wti")
 MACRO_INDICATOR_SPECS = {
@@ -1529,6 +1559,34 @@ def format_discipline_action_card(action_card: list[dict[str, str]]) -> str:
     return "\n".join(f"{item['label']}｜{item['price_zone']}：{item['rule']}" if item.get("price_zone") else f"{item['label']}：{item['rule']}" for item in action_card)
 
 
+def watch_conditions_from_discipline_card(action_card: Any) -> dict[str, str]:
+    """Map a validated action card to explicit watchlist conditions."""
+    if not isinstance(action_card, list):
+        return {"entry_condition": "", "pause_condition": ""}
+    by_key = {
+        str(item.get("key") or ""): item
+        for item in action_card
+        if isinstance(item, dict)
+    }
+
+    def line(key: str, label: str) -> str:
+        item = by_key.get(key, {})
+        price_zone = " ".join(str(item.get("price_zone") or "").split())
+        rule = " ".join(str(item.get("rule") or "").split())
+        if not price_zone or not rule or not re.search(r"\d", price_zone):
+            return ""
+        return f"{label}｜{price_zone}：{rule}"
+
+    entry_lines = [
+        line("add", "首笔建仓观察"),
+        line("close_validation", "收盘验证"),
+    ]
+    return {
+        "entry_condition": "\n".join(value for value in entry_lines if value),
+        "pause_condition": line("pause", "暂停／重审"),
+    }
+
+
 def validate_discipline_draft(document: Any, expected_key: str, expected_analysis_id: str) -> tuple[dict[str, Any] | None, str]:
     """Accept only a complete, task-bound candidate; never infer one from prose."""
     if not isinstance(document, dict):
@@ -2027,11 +2085,12 @@ def instrument_detail(paths: dict[str, Path], market: str, symbol: str) -> dict[
         "transactions": transactions,
         "analyses": analyses[:100],
         "discipline": {
-            "active_plan": str((position or {}).get("intraday_plan") or "").strip(),
-            "versions": position_plan_versions(position or {}),
+            "active_plan": str((position or watch or {}).get("intraday_plan") or "").strip(),
+            "versions": position_plan_versions(position or watch or {}),
             "drafts": drafts[:10],
             "pending": pending_discipline_draft(paths, market, key),
-            "can_generate": bool(position and is_likely_stock(market, canonical, name)),
+            "can_generate": bool((position or watch) and is_likely_stock(market, canonical, name)),
+            "watch_mode": not bool(position) and bool(watch),
         },
         "profile": profile,
         "profile_error": profile_error,
@@ -2056,16 +2115,42 @@ def apply_discipline_draft(paths: dict[str, Path], market: str, symbol: str, ana
     portfolio = read_json(portfolio_path, {"market": market, "positions": []})
     positions = portfolio.get("positions") if isinstance(portfolio.get("positions"), list) else []
     position = next((item for item in positions if isinstance(item, dict) and canonical_symbol(market, str(item.get("symbol", ""))) == canonical), None)
-    if not position:
-        raise ValueError("该标的已不在真实持仓中，不能采用纪律草案")
+    if position:
+        plan = draft["proposed_intraday_plan"]
+        position["intraday_plan"] = plan
+        append_plan_version(position, plan, {"kind": "discipline-draft", "analysis_id": analysis_id})
+        portfolio["market"] = market
+        portfolio["updated_at"] = now()
+        with WRITE_LOCK:
+            write_json(portfolio_path, portfolio)
+        return {"analysis_id": analysis_id, "intraday_plan": plan, "versions": position_plan_versions(position), "scope": "position"}
+
+    watchlist_path = market_document(paths, market, "watchlist")
+    watchlist_document = read_json(watchlist_path, {"market": market, "items": []})
+    watchlist = watchlist_document.get("items") if isinstance(watchlist_document.get("items"), list) else []
+    watch = next((item for item in watchlist if isinstance(item, dict) and canonical_symbol(market, str(item.get("symbol", ""))) == canonical), None)
+    if not watch:
+        raise ValueError("该标的已不在持仓或观察池中，不能采用纪律草案")
     plan = draft["proposed_intraday_plan"]
-    position["intraday_plan"] = plan
-    append_plan_version(position, plan, {"kind": "discipline-draft", "analysis_id": analysis_id})
-    portfolio["market"] = market
-    portfolio["updated_at"] = now()
+    watch["intraday_plan"] = plan
+    mapped_conditions = watch_conditions_from_discipline_card(draft.get("action_card"))
+    filled_conditions: dict[str, str] = {}
+    for field in ("entry_condition", "pause_condition"):
+        value = mapped_conditions[field]
+        if value and not str(watch.get(field) or "").strip():
+            watch[field] = value
+            filled_conditions[field] = value
+    watchlist_document["market"] = market
+    watchlist_document["updated_at"] = now()
     with WRITE_LOCK:
-        write_json(portfolio_path, portfolio)
-    return {"analysis_id": analysis_id, "intraday_plan": plan, "versions": position_plan_versions(position)}
+        write_json(watchlist_path, watchlist_document)
+    return {
+        "analysis_id": analysis_id,
+        "intraday_plan": plan,
+        "versions": [],
+        "scope": "watchlist",
+        "filled_conditions": filled_conditions,
+    }
 
 
 def execution_profile(analysis_type: str = "", network_supplement: bool = False) -> dict[str, Any]:
@@ -2882,6 +2967,7 @@ def intraday_action_context(data: dict[str, Any]) -> dict[str, Any]:
             "thesis": str(item.get("thesis") or "").strip(),
             "entry_condition": str(item.get("entry_condition") or "").strip(),
             "pause_condition": str(item.get("pause_condition") or "").strip(),
+            "intraday_plan": str(item.get("intraday_plan") or "").strip(),
             "status": str(item.get("status") or "").strip(),
         })
     return {
@@ -3830,14 +3916,14 @@ def create_prompt(record: dict[str, Any], context_file: Path, research_sources_f
 
 本次冻结输入快照：{context_file}
 先读取顶层 `macro_context` 并遵循 `$investment-os-macro-context`；它是创建任务时冻结的宏观缓存，不得用当前联网数据静默覆盖。若为 null，说明宏观缓存不可用，但继续完成任务。
-目标真实持仓：{target}
+目标标的：{target}
 用户已确认的生成偏好（不可自行改写）：{json.dumps(preferences, ensure_ascii=False)}
 额外关注：{extra}
 
-先读取快照中的 `discipline_generator`、目标持仓、当前已确认纪律、`research_data` 和可用的结构化研究摘要。`research_data` 是服务端已冻结的来源标注数据包：其中的 `quote` 是当前价格事实，`daily_candles`（状态为 ready 或 partial）与 `price_stats` 是生成价格带的优先依据，`fundamentals` 与 `announcements` 只用于解释这些价格带的基本面锚点。若日线是 partial，必须在依据或资料缺口说明其缓存时间与局限。只做足以支持行动阈值的必要公开资料核验；不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
+先读取快照中的 `discipline_generator`、目标标的、当前已确认纪律、`research_data` 和可用的结构化研究摘要。目标可能来自真实持仓或观察池；观察池标的没有数量和成本时，必须明确围绕首笔建仓条件、后续加仓观察区、暂停／重审线和收盘验证生成规则。`research_data` 是服务端已冻结的来源标注数据包：其中的 `quote` 是当前价格事实，`daily_candles`（状态为 ready 或 partial）与 `price_stats` 是生成价格带的优先依据，`fundamentals` 与 `announcements` 只用于解释这些价格带的基本面锚点。若日线是 partial，必须在依据或资料缺口说明其缓存时间与局限。只做足以支持行动阈值的必要公开资料核验；不要调用或复写 `$investment-research` 的完整长报告流程，也不要把财务指标、研究过程或泛化市场评论塞入行动卡。
 
 硬性数据边界：
-1. `market_data.positions` 中此标的的数量、成本、现价及已有 `intraday_plan` 是唯一用户事实；不得修改、覆盖或将任何候选内容写回 portfolio、交易流水、观察池或决策台账。
+1. `market_data.positions` 或 `market_data.watchlist` 中此标的的用户维护信息，以及冻结行情中的现价，是唯一用户事实；不得修改、覆盖或将任何候选内容写回 portfolio、交易流水、观察池或决策台账。
 2. 可联网核验会改变本次五项规则的公司披露、关键事件或价格事实。每条实际使用的资料都必须写入 `{sources_file}`，包含用途、摘要、来源 URL、披露或访问时间、主/次来源与核验状态。
 3. 不读取旧报告或旧对话来假装它们是用户已确认规则。历史结构化摘要仅可作为快照明确提供的参考；不能编造价格线。日内 high/low 只能辅助判断当天波动，绝不能单独伪装为中短期加仓／减仓区。若 `daily_candles` 为 ready 或 partial，必须结合其 20／60 日区间、当前成本和至少一项可核验基本面锚点，给出明确的候选加仓区与减仓复核区（用户选择“暂不加仓”时，加仓区只记录为观察区，不建议执行）。若核心数据包确实缺失，才可写“当前价 X 附近，仅观察，不设候选区间”，并在资料缺口逐项说明原因。
 4. 每一项规则必须条件化、可读且不构成无条件买卖指令；模型不能自动采用或执行交易。“减仓”只可表述为价格到达后的复核区，不能伪装成自动卖出指令。
@@ -4057,6 +4143,72 @@ def queue_position() -> int:
     return ANALYSIS_QUEUE.qsize()
 
 
+def analysis_run_key(paths: Mapping[str, Path], run_id: str) -> tuple[str, str]:
+    return (str(Path(paths["root"]).expanduser().resolve(strict=False)), str(run_id))
+
+
+def _next_execution_event_sequence(path: Path) -> int:
+    highest = -1
+    if path.is_file():
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if validate_execution_event(event):
+                    highest = max(highest, int(event["sequence"]))
+    return highest + 1
+
+
+def append_analysis_event(run_dir: Path, run_id: str, event_type: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    path = run_dir / "execution-events.jsonl"
+    with WRITE_LOCK:
+        event = create_execution_event(
+            run_id=run_id,
+            sequence=_next_execution_event_sequence(path),
+            event_type=event_type,
+            payload=payload,
+            created_at=now(),
+        )
+        append_execution_event(path, event)
+    return event
+
+
+def cancel_analysis(paths: dict[str, Path], run_id: str) -> dict[str, Any]:
+    run_dir = analysis_path(paths, run_id)
+    if not run_dir:
+        raise ValueError("未找到分析记录")
+    with WRITE_LOCK:
+        record_path = run_dir / "record.json"
+        record = read_json(record_path, {})
+        status = str(record.get("status") or "")
+        if status == "queued":
+            record.update({
+                "status": "cancelled",
+                "cancelled_at": now(),
+                "completed_at": now(),
+                "status_detail": "任务已在排队时取消；本次使用的数据仍保留，未调用 Codex。",
+            })
+            append_analysis_event(run_dir, run_id, "run.cancelled", {"stage": "queued"})
+            write_json(record_path, record)
+            return record
+        if status == "running":
+            with ACTIVE_ANALYSES_LOCK:
+                cancel_event = ACTIVE_ANALYSES.get(analysis_run_key(paths, run_id))
+            if cancel_event is None:
+                raise ValueError("任务运行进程已不可用，请刷新状态后重试。")
+            cancel_event.set()
+            record.update({
+                "status": "cancelling",
+                "cancel_requested_at": now(),
+                "status_detail": "正在取消运行中的分析；任务档案和已产生日志仍会保留。",
+            })
+            write_json(record_path, record)
+            return record
+        raise ValueError("该任务当前状态不能取消。")
+
+
 def analysis_worker_count() -> int:
     """Return the bounded local Codex worker capacity.
 
@@ -4076,14 +4228,15 @@ def enqueue_analysis(paths: dict[str, Path], run_dir: Path) -> None:
     ANALYSIS_QUEUE.put((paths, run_dir))
 
 
-def analysis_worker() -> None:
+def analysis_worker(executor_factory: Callable[[], AnalysisExecutor] | None = None) -> None:
     """Run one queued task at a time; each worker owns one Codex process."""
+    factory = executor_factory or default_analysis_executor
     while True:
         paths, run_dir = ANALYSIS_QUEUE.get()
         try:
             record = read_json(run_dir / "record.json", {})
             if isinstance(record, dict) and record.get("status") == "queued":
-                execute_analysis(paths, run_dir, record)
+                execute_analysis(paths, run_dir, record, executor=factory())
         finally:
             ANALYSIS_QUEUE.task_done()
 
@@ -4108,6 +4261,24 @@ def recover_pending_analyses(paths: dict[str, Path]) -> None:
     for record in list_analyses(paths):
         run_dir = analysis_path(paths, str(record.get("id", "")))
         if not run_dir:
+            continue
+        if record.get("status") == "cancelling":
+            completed_at = now()
+            record.update({
+                "status": "cancelled",
+                "cancelled_at": completed_at,
+                "completed_at": completed_at,
+                "status_detail": "取消请求已在服务重启后归档；任务档案和已产生日志仍保留。",
+            })
+            execution_path = run_dir / "execution.json"
+            execution = read_json(execution_path, {})
+            if execution:
+                execution.update({"status": "cancelled", "completed_at": completed_at, "recovered_after_restart": True})
+            with WRITE_LOCK:
+                append_analysis_event(run_dir, str(record.get("id", "")), "run.cancelled", {"reason": "service_restart"})
+                if execution:
+                    write_json(execution_path, execution)
+                write_json(run_dir / "record.json", record)
             continue
         if record.get("status") == "running":
             result_path = resolve_report_file(run_dir)
@@ -4190,7 +4361,91 @@ def analysis_environment(paths: dict[str, Path]) -> dict[str, str]:
     return environment
 
 
-def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, Any]) -> None:
+def conversation_context(paths: dict[str, Path]) -> dict[str, Any]:
+    """Create the narrow, read-only fact packet exposed to one Q&A Turn."""
+    recent = []
+    for record in list_analyses(paths)[:20]:
+        if not isinstance(record, dict):
+            continue
+        recent.append({
+            key: record.get(key)
+            for key in ("id", "market", "analysis_type", "research_mode", "research_mode_label", "target", "status", "created_at", "completed_at", "status_detail")
+            if record.get(key) not in (None, "")
+        })
+    discipline = {}
+    for market in ("us", "a-share"):
+        data = get_market_data(paths, market)
+        discipline[market] = {
+            "positions": [
+                {key: item.get(key) for key in ("symbol", "name", "intraday_plan") if item.get(key) not in (None, "")}
+                for item in data.get("positions", []) if isinstance(item, dict)
+            ],
+            "watchlist": [
+                {key: item.get(key) for key in ("symbol", "name", "thesis", "entry_condition", "pause_condition") if item.get(key) not in (None, "")}
+                for item in data.get("watchlist", []) if isinstance(item, dict)
+            ],
+        }
+    return {
+        "schema": "investment-os/conversation-context-v1",
+        "generated_at": now(),
+        "markets": {
+            market: get_market_data(paths, market)
+            for market in ("us", "a-share")
+        },
+        "recent_analyses": recent,
+        "current_discipline": discipline,
+        "read_only": True,
+    }
+
+
+def default_analysis_executor(environment: Mapping[str, str] | None = None) -> AnalysisExecutor:
+    source = os.environ if environment is None else environment
+    selected = str(source.get(ANALYSIS_EXECUTOR_ENV, "cli")).strip().lower() or "cli"
+    cli_executor = LocalCodexCliExecutor()
+    sdk_analysis_types = {
+        item.strip()
+        for item in str(source.get(SDK_ANALYSIS_TYPES_ENV, "")).split(",")
+        if item.strip() in SDK_ANALYSIS_TYPE_ALLOWLIST
+    }
+    if selected in {"cli", "sdk"}:
+        # ``sdk`` is intentionally still a router: a malformed global selector
+        # must not expand the M3 gray rollout beyond the hard allowlist.
+        if sdk_analysis_types:
+            return AnalysisExecutorRouter(
+                default_executor=cli_executor,
+                sdk_executor=CodexSdkExecutor(fallback=cli_executor),
+                sdk_analysis_types=sdk_analysis_types,
+            )
+        return cli_executor
+    if selected == "fake":
+        return FakeAnalysisExecutor(str(source.get(FAKE_ANALYSIS_SCENARIO_ENV, "success")))
+    raise ValueError(f"不支持的分析执行器：{selected}")
+
+
+def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, Any], executor: AnalysisExecutor | None = None) -> None:
+    """Register one active run so cancellation is scoped to user workspace and run id."""
+    run_id = str(record.get("id", ""))
+    key = analysis_run_key(paths, run_id)
+    cancel_event = threading.Event()
+    with ACTIVE_ANALYSES_LOCK:
+        if key in ACTIVE_ANALYSES:
+            raise RuntimeError("该分析任务已在运行")
+        ACTIVE_ANALYSES[key] = cancel_event
+    try:
+        _execute_analysis(paths, run_dir, record, executor, cancel_event)
+    finally:
+        with ACTIVE_ANALYSES_LOCK:
+            if ACTIVE_ANALYSES.get(key) is cancel_event:
+                ACTIVE_ANALYSES.pop(key, None)
+
+
+def _execute_analysis(
+    paths: dict[str, Path],
+    run_dir: Path,
+    record: dict[str, Any],
+    executor: AnalysisExecutor | None,
+    cancel_event: threading.Event,
+) -> None:
     record_path = run_dir / "record.json"
     result_path = run_dir / "result.md"
     summary_path = run_dir / "summary.md"
@@ -4198,18 +4453,23 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
     prompt_path = run_dir / "prompt.md"
     execution_path = run_dir / "execution.json"
     events_path = run_dir / "codex-events.jsonl"
+    internal_events_path = run_dir / "execution-events.jsonl"
     stdout_path = run_dir / "stdout.log"
     stderr_path = run_dir / "stderr.log"
     result_meta_path = run_dir / "result-meta.json"
     research_sources_path = run_dir / "research-sources.md"
     profile_path = run_dir / "stock-profile.json"
     report_normalization = {"applied": False, "original_file": None}
-    timeout_seconds = analysis_timeout_seconds(record)
-    timeout_minutes = max(1, (timeout_seconds + 59) // 60)
-    record["status"] = "running"
-    record["started_at"] = now()
-    record["status_detail"] = "正在联网整理隔夜市场、持仓新闻、公告与财报日历，并生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在根据本次盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据持仓、你的生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else f"正在进行{'联网补充的' if record.get('network_supplement') else ''}{'A 股' if record['market'] == 'a-share' else '美股'}收盘复盘。" if record["analysis_type"] == "close-review" else "正在使用本机 Codex 生成研究报告。"
     with WRITE_LOCK:
+        latest_record = read_json(record_path, record)
+        if latest_record.get("status") in {"cancelled", "cancelling"}:
+            return
+        record = latest_record
+        timeout_seconds = analysis_timeout_seconds(record)
+        timeout_minutes = max(1, (timeout_seconds + 59) // 60)
+        record["status"] = "running"
+        record["started_at"] = now()
+        record["status_detail"] = "正在联网整理隔夜市场、持仓新闻、公告与财报日历，并生成持仓影响清单。" if record["analysis_type"] == "morning" else "正在根据本次盘中行情核验异动、公告、新闻与行业驱动，并生成组合行动清单。" if record["analysis_type"] == "intraday" else "正在依据持仓、你的生成偏好与必要公开资料生成五项候选行动卡；不会自动修改当前纪律。" if record["analysis_type"] == "discipline-draft" else f"正在进行{'联网补充的' if record.get('network_supplement') else ''}{'A 股' if record['market'] == 'a-share' else '美股'}收盘复盘。" if record["analysis_type"] == "close-review" else "正在使用本机 Codex 生成研究报告。"
         write_json(record_path, record)
 
     executable = shutil.which("codex")
@@ -4222,6 +4482,7 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         except SecretStorageError:
             selected_model = None
     command = codex_command(executable, paths["root"], summary_path, prompt, record["analysis_type"], bool(record.get("network_supplement")), selected_model or DEFAULT_MODEL) if executable else []
+    execution_environment = analysis_environment(paths)
     execution = {
         "schema": "investment-os/codex-execution-v1",
         "started_at": record["started_at"],
@@ -4230,9 +4491,16 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         "profile": record.get("execution_profile", execution_profile()),
         "prompt_file": prompt_path.name,
         "event_file": events_path.name,
+        "internal_event_file": internal_events_path.name,
         "stdout_file": stdout_path.name,
         "stderr_file": stderr_path.name,
         "summary_file": summary_path.name,
+        "model": selected_model or DEFAULT_MODEL,
+        "analysis_type": str(record.get("analysis_type", "")),
+        "network_access": (
+            record.get("analysis_type") in {"morning", "intraday", "research", "discipline-draft"}
+            or (record.get("analysis_type") == "close-review" and bool(record.get("network_supplement")))
+        ),
         "timeout_seconds": timeout_seconds,
     }
     started = time.monotonic()
@@ -4240,35 +4508,51 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
         prompt_path.write_text(prompt + "\n", encoding="utf-8")
         write_json(execution_path, execution)
     try:
-        if not executable:
-            raise FileNotFoundError("未找到 codex 命令；请安装并登录 Codex CLI 后重试。")
-        # Write directly to files instead of capture_output.  Codex may launch
-        # short-lived helper processes; if one inherits a pipe, communicate()
-        # can wait forever after the main CLI process has already completed.
-        with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open("w", encoding="utf-8") as stderr_file:
-            process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file, text=True, start_new_session=True, env=analysis_environment(paths))
-            deadline = time.monotonic() + timeout_seconds
-            while process.poll() is None:
-                if time.monotonic() >= deadline:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                        process.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired):
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    raise subprocess.TimeoutExpired(command, timeout_seconds)
-                time.sleep(0.25)
-        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
-        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
-        events_path.write_text(stdout, encoding="utf-8")
-        execution.update({"exit_code": process.returncode, "status": "completed" if process.returncode == 0 else "failed"})
-        if process.returncode != 0:
-            # codex 把运行时错误以 JSON 事件流写到 stdout，stderr 往往只有无关的 stdin 提示。
-            # 合并两者取有效错误信息（最后 1600 字符），让 classify_execution_error 能精准识别。
-            combined = "\n".join(part for part in [stdout, stderr] if part).strip()
-            raise RuntimeError(combined[-1600:] or "Codex 未返回错误详情")
+        def emit_internal_event(event: dict[str, Any]) -> None:
+            if not validate_execution_event(event) or str(event.get("run_id")) != str(record.get("id", "")):
+                return
+            with WRITE_LOCK:
+                append_execution_event(internal_events_path, event)
+
+        selected_executor = executor or default_analysis_executor()
+        execution_result = selected_executor.execute(
+            ExecutionSpec(
+                run_id=str(record.get("id", "")),
+                workspace=paths["root"],
+                run_dir=run_dir,
+                command=tuple(command),
+                environment=execution_environment,
+                prompt=prompt,
+                model=selected_model or DEFAULT_MODEL,
+                analysis_type=str(record.get("analysis_type", "")),
+                network_access=(
+                    record.get("analysis_type") in {"morning", "intraday", "research", "discipline-draft"}
+                    or (record.get("analysis_type") == "close-review" and bool(record.get("network_supplement")))
+                ),
+                timeout_seconds=timeout_seconds,
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
+                event_path=events_path,
+            ),
+            emit_internal_event,
+            cancel_event.is_set,
+        )
+        execution.update({
+            "exit_code": execution_result.exit_code,
+            "status": execution_result.status,
+            "executor": execution_result.executor or "unknown",
+            "executor_version": execution_result.executor_version,
+        })
+        if execution_result.status == "timed_out":
+            record.update({"status": "failed", "completed_at": now(), "status_detail": f"Codex 分析在 {timeout_minutes} 分钟内未完成，可从记录详情重试。"})
+            return
+        if execution_result.status == "cancelled":
+            record.update({"status": "cancelled", "completed_at": now(), "status_detail": "Codex 分析已取消；冻结输入和已生成日志仍保留。"})
+            return
+        if execution_result.status == "blocked":
+            raise FileNotFoundError(execution_result.error or "未找到 codex 命令；请安装并登录 Codex CLI 后重试。")
+        if execution_result.status == "failed":
+            raise RuntimeError(execution_result.error or "Codex 未返回错误详情")
         if not result_path.exists() and record.get("discipline_draft_requested"):
             # The structured action card is independently validated below.  If
             # Codex omitted only the Markdown deliverable, render a transparent
@@ -4295,34 +4579,37 @@ def execute_analysis(paths: dict[str, Path], run_dir: Path, record: dict[str, An
             record["discipline_draft_error"] = draft_error
             completed_detail = "候选纪律已生成；请在标的档案审阅并手动采用。" if draft else "纪律草案已完成，但候选行动卡暂不可用；请查看报告与资料缺口。"
         record.update({"status": "completed", "completed_at": now(), "status_detail": completed_detail, "result_file": str(result_path.relative_to(paths["root"]))})
-    except subprocess.TimeoutExpired as exc:
-        timeout_stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
-        timeout_stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
-        if timeout_stdout:
-            with stdout_path.open("a", encoding="utf-8") as stdout_file:
-                stdout_file.write(timeout_stdout)
-            with events_path.open("a", encoding="utf-8") as events_file:
-                events_file.write(timeout_stdout)
-        if timeout_stderr:
-            with stderr_path.open("a", encoding="utf-8") as stderr_file:
-                stderr_file.write(timeout_stderr)
-        if not events_path.exists() or events_path.stat().st_size == 0:
-            written_stdout = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
-            if written_stdout:
-                events_path.write_text(written_stdout, encoding="utf-8")
-        execution.update({"status": "timed_out", "exit_code": None})
-        record.update({"status": "failed", "completed_at": now(), "status_detail": f"Codex 分析在 {timeout_minutes} 分钟内未完成，可从记录详情重试。"})
     except FileNotFoundError as exc:
-        stderr_path.write_text(str(exc), encoding="utf-8")
-        execution.update({"status": "blocked", "error": str(exc)})
-        record.update({"status": "blocked", "completed_at": now(), "status_detail": str(exc)})
+        error = redact_execution_text(exc, execution_environment)
+        stderr_path.write_text(error, encoding="utf-8")
+        execution.update({"status": "blocked", "error": error})
+        record.update({"status": "blocked", "completed_at": now(), "status_detail": error})
     except Exception as exc:  # noqa: BLE001
+        error = redact_execution_text(exc, execution_environment)
         if not stderr_path.exists():
-            stderr_path.write_text(str(exc), encoding="utf-8")
-        execution.update({"status": "failed", "error": str(exc)})
-        record.update({"status": "failed", "completed_at": now(), "status_detail": str(exc)})
+            stderr_path.write_text(error, encoding="utf-8")
+        execution.update({"status": "failed", "error": error})
+        record.update({"status": "failed", "completed_at": now(), "status_detail": error})
     finally:
         execution.update({"completed_at": now(), "duration_seconds": round(time.monotonic() - started, 2)})
+        with WRITE_LOCK:
+            archived_status = str(read_json(record_path, {}).get("status") or "")
+            cancellation_won = cancel_event.is_set() or archived_status == "cancelling"
+            if cancellation_won:
+                if execution.get("status") != "cancelled":
+                    append_analysis_event(run_dir, str(record.get("id", "")), "run.cancelled", {"stage": "running"})
+                execution["status"] = "cancelled"
+                record.pop("result_file", None)
+                record.update({
+                    "status": "cancelled",
+                    "cancelled_at": now(),
+                    "completed_at": now(),
+                    "status_detail": "Codex 分析已取消；冻结输入和已生成日志仍保留。",
+                })
+            # Publish the terminal state while holding the same lock used by
+            # cancel_analysis(), so a late cancel cannot overwrite completion
+            # or be overwritten by the final archive write below.
+            write_json(record_path, record)
         error_summary = classify_execution_error(str(record.get("status_detail", "")), str(execution.get("status", "")))
         record["error_summary"] = error_summary
         context = read_json(context_path, {})
@@ -4417,6 +4704,10 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
     ANALYSIS_POST_SUFFIXES = ("/research", "/regenerate", "/retry")
 
     def _is_analysis_post(self, path: str) -> bool:
+        if path.startswith("/api/conversations/") and path.endswith("/messages"):
+            return True
+        if path.startswith("/api/conversations/") and path.endswith("/retry"):
+            return True
         if path in self.ANALYSIS_POST_PATHS:
             return True
         if path.endswith(self.ANALYSIS_POST_SUFFIXES) and (
@@ -4663,7 +4954,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 )
                 return
             if parsed.path == "/api/health":
-                self.send_json({"status": "ok", "workspace": self.workspace_label(), "auth_required": self.auth_enabled, "codex_found": bool(shutil.which("codex")), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "analysis_concurrency": ANALYSIS_WORKER_COUNT or analysis_worker_count(), "time": now()})
+                self.send_json({"status": "ok", "workspace": self.workspace_label(), "auth_required": self.auth_enabled, "codex_found": bool(shutil.which("codex")), "python_version": sys.version.split()[0], "analysis_executor": str(os.environ.get(ANALYSIS_EXECUTOR_ENV, "cli") or "cli"), "sdk_analysis_types": sorted(item.strip() for item in str(os.environ.get(SDK_ANALYSIS_TYPES_ENV, "")).split(",") if item.strip() in SDK_ANALYSIS_TYPE_ALLOWLIST), "execution_profile": execution_profile(), "openbb": openbb_status(self.paths), "queue_depth": queue_position(), "analysis_concurrency": ANALYSIS_WORKER_COUNT or analysis_worker_count(), "time": now()})
                 return
             if parsed.path == "/api/openbb/status":
                 self.send_json(openbb_status(self.paths, refresh=True))
@@ -4713,13 +5004,48 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/analyses":
                 self.send_json({"items": list_analyses(self.paths)})
                 return
+            if parsed.path == "/api/conversations":
+                archived_value = query.get("archived", ["false"])[0].strip().lower()
+                if archived_value not in {"true", "false"}:
+                    raise ValueError("归档筛选参数不正确")
+                self.send_json({"items": list_conversations(self.paths, archived=archived_value == "true")})
+                return
+            if parsed.path.startswith("/api/conversations/"):
+                conversation_id = parsed.path.rsplit("/", 1)[-1]
+                self.send_json({"conversation": get_conversation(self.paths, conversation_id)})
+                return
+            if parsed.path.startswith("/api/analyses/") and parsed.path.endswith("/events"):
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 4:
+                    self.send_json({"error": "事件路径不正确"}, HTTPStatus.NOT_FOUND)
+                    return
+                run_dir = analysis_path(self.paths, parts[2])
+                if not run_dir:
+                    self.send_json({"error": "未找到分析记录"}, HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    after = int(query.get("after", ["-1"])[0])
+                except (TypeError, ValueError):
+                    self.send_json({"error": "事件游标不正确"}, HTTPStatus.BAD_REQUEST)
+                    return
+                record = read_json(run_dir / "record.json", {})
+                events = read_execution_events(run_dir / "execution-events.jsonl", after=after, limit=200)
+                next_sequence = int(events[-1]["sequence"]) if events else after
+                status = str(record.get("status") or "")
+                self.send_json({
+                    "events": events,
+                    "next_sequence": next_sequence,
+                    "status": status,
+                    "terminal": status in {"completed", "failed", "blocked", "cancelled"},
+                })
+                return
             if parsed.path.startswith("/api/analyses/") and "/logs/" in parsed.path:
                 parts = parsed.path.split("/")
                 if len(parts) != 6 or parts[4] != "logs":
                     self.send_json({"error": "日志路径不正确"}, HTTPStatus.NOT_FOUND)
                     return
                 run_dir = analysis_path(self.paths, parts[3])
-                allowed = {"context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "codex-events.jsonl", "stdout.log", "stderr.log"}
+                allowed = {"context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "execution-events.jsonl", "codex-events.jsonl", "stdout.log", "stderr.log"}
                 filename = parts[5]
                 if not run_dir or filename not in allowed or not (run_dir / filename).is_file():
                     self.send_json({"error": "该运行暂无此日志"}, HTTPStatus.NOT_FOUND)
@@ -4757,7 +5083,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 result_path = candidate_result if archived_report else None
                 is_html = bool(result_path and result_path.suffix.lower() in {".html", ".htm"})
                 result = result_path.read_text(encoding="utf-8", errors="replace") if result_path and not is_html else ""
-                log_names = [name for name in ("context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
+                log_names = [name for name in ("context.json", "prompt.md", "execution.json", "result-meta.json", "research-sources.md", "summary.md", "execution-events.jsonl", "codex-events.jsonl", "stdout.log", "stderr.log") if (run_dir / name).is_file()]
                 context = read_json(run_dir / "context.json", {})
                 report_is_summary = bool(
                     result_path
@@ -4808,6 +5134,69 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     {"ok": True, "user": self.current_user.public_profile()},  # type: ignore[union-attr]
                     cookies=[self._session_cookie_header(session_id)],
                 )
+                return
+            if self.path == "/api/conversations":
+                title = str(body.get("title") or "新的投资问答").strip()
+                if len(title) > 120:
+                    raise ValueError("会话标题不能超过 120 个字符")
+                record = create_conversation(self.paths, title)
+                self.send_json({"ok": True, "conversation": record}, HTTPStatus.CREATED)
+                return
+            if self.path.startswith("/api/conversations/") and self.path.endswith("/messages"):
+                parts = self.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ValueError("会话消息路径不正确")
+                conversation_id = parts[2]
+                selected_model = str(body.get("model") or DEFAULT_MODEL).strip()
+                if selected_model not in AVAILABLE_MODELS:
+                    raise ValueError("不支持的模型")
+                environment = analysis_environment(self.paths)
+                record = CONVERSATION_MANAGER.submit(
+                    self.paths,
+                    conversation_id,
+                    body.get("content", ""),
+                    environment=environment,
+                    model=selected_model,
+                    context=conversation_context(self.paths),
+                )
+                self.send_json({"ok": True, "conversation": record}, HTTPStatus.ACCEPTED)
+                return
+            if self.path.startswith("/api/conversations/") and self.path.endswith("/cancel"):
+                parts = self.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ValueError("会话取消路径不正确")
+                record = CONVERSATION_MANAGER.cancel(self.paths, parts[2])
+                self.send_json({"ok": True, "conversation": record})
+                return
+            if self.path.startswith("/api/conversations/") and self.path.endswith("/retry"):
+                parts = self.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ValueError("会话重试路径不正确")
+                conversation_id = parts[2]
+                selected_model = str(body.get("model") or DEFAULT_MODEL).strip()
+                if selected_model not in AVAILABLE_MODELS:
+                    raise ValueError("不支持的模型")
+                record = CONVERSATION_MANAGER.retry(
+                    self.paths,
+                    conversation_id,
+                    environment=analysis_environment(self.paths),
+                    model=selected_model,
+                )
+                self.send_json({"ok": True, "conversation": record}, HTTPStatus.ACCEPTED)
+                return
+            if self.path.startswith("/api/conversations/") and self.path.endswith("/archive"):
+                parts = self.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ValueError("会话归档路径不正确")
+                record = CONVERSATION_MANAGER.archive(self.paths, parts[2])
+                self.send_json({"ok": True, "conversation": record})
+                return
+            if self.path.startswith("/api/conversations/") and self.path.endswith("/restore"):
+                parts = self.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ValueError("会话恢复路径不正确")
+                record = CONVERSATION_MANAGER.restore(self.paths, parts[2])
+                self.send_json({"ok": True, "conversation": record})
                 return
             if self.path == "/api/market":
                 market = body.get("market")
@@ -4898,8 +5287,8 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                     raise ValueError(preference_error)
                 detail = instrument_detail(self.paths, market, symbol)
                 instrument = detail["instrument"]
-                if not detail.get("position"):
-                    raise ValueError("首版纪律草案仅支持真实持仓；观察池请先维护首笔与暂停条件")
+                if not detail.get("position") and not detail.get("watch"):
+                    raise ValueError("该标的不在持仓或观察池中，不能生成纪律草案")
                 if not detail.get("discipline", {}).get("can_generate"):
                     raise ValueError("首版纪律草案仅支持股票；ETF 请继续手动维护盘中纪律")
                 duplicate = next((
@@ -5076,15 +5465,7 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
                 return
             if self.path.startswith("/api/analyses/") and self.path.endswith("/cancel"):
                 analysis_id = self.path.rsplit("/", 2)[-2]
-                run_dir = analysis_path(self.paths, analysis_id)
-                if not run_dir:
-                    raise ValueError("未找到分析记录")
-                with WRITE_LOCK:
-                    record = read_json(run_dir / "record.json", {})
-                    if record.get("status") != "queued":
-                        raise ValueError("只能取消尚未开始的排队任务；运行中的 Codex 任务请等待结束后查看日志。")
-                    record.update({"status": "cancelled", "cancelled_at": now(), "status_detail": "任务已在排队时取消；本次使用的数据仍保留，未调用 Codex。"})
-                    write_json(run_dir / "record.json", record)
+                record = cancel_analysis(self.paths, analysis_id)
                 self.send_json({"ok": True, "record": record})
                 return
             if self.path.startswith("/api/analyses/") and self.path.endswith("/regenerate"):
@@ -5286,6 +5667,9 @@ class InvestmentHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except FileExistsError:
             self.send_json({"error": "任务标识冲突，请重试"}, HTTPStatus.CONFLICT)
+        except Exception as exc:  # noqa: BLE001
+            print(f"POST request failed: {exc}", file=sys.stderr)
+            self.send_json({"error": "服务端处理请求失败，请查看服务日志"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def handle_store_credentials(self, body: dict[str, Any]) -> None:
         """Persist the caller's own model API key and selected model; the key never comes back."""

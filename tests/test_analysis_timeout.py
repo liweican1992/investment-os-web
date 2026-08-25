@@ -8,24 +8,14 @@ from unittest.mock import patch
 APP_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP_ROOT))
 import server  # noqa: E402
+from analysis_executor import ExecutionResult  # noqa: E402
 
 
-class FakeTimeoutProcess:
-    pid = 43210
-
-    def __init__(self, command, stdout, stderr, **kwargs):
-        stdout.write("codex stdout before timeout\n")
-        stdout.flush()
-        stderr.write("codex stderr before timeout\n")
-        stderr.flush()
-        self.returncode = None
-
-    def poll(self):
-        return None
-
-    def wait(self, timeout=None):
-        self.returncode = -15
-        return self.returncode
+class TimedOutExecutor:
+    def execute(self, spec, emit, cancelled):
+        spec.stdout_path.write_text("codex stdout before timeout\n", encoding="utf-8")
+        spec.stderr_path.write_text("codex stderr before timeout\n", encoding="utf-8")
+        return ExecutionResult("timed_out", None, 3600)
 
 
 class AnalysisTimeoutTests(unittest.TestCase):
@@ -70,17 +60,16 @@ class AnalysisTimeoutTests(unittest.TestCase):
                 "network_supplement": False, "status": "queued", "execution_profile": {"runner": "test"},
             })
             (run_dir / "codex-events.jsonl").write_text("existing event\n", encoding="utf-8")
-            monotonic_values = iter((0.0, 0.0, 9999.0, 9999.0))
-
             with patch.object(server, "create_prompt", return_value="test prompt"), \
                 patch.object(server, "codex_command", return_value=["codex", "exec"]), \
                 patch.object(server, "execution_profile", return_value={"runner": "test"}), \
-                patch.object(server.shutil, "which", return_value="codex"), \
-                patch.object(server.subprocess, "Popen", side_effect=FakeTimeoutProcess), \
-                patch.object(server.os, "killpg") as killpg, \
-                patch.object(server.time, "monotonic", side_effect=lambda: next(monotonic_values)), \
-                patch.object(server.time, "sleep"):
-                server.execute_analysis(paths, run_dir, server.read_json(run_dir / "record.json", {}))
+                patch.object(server.shutil, "which", return_value="codex"):
+                server.execute_analysis(
+                    paths,
+                    run_dir,
+                    server.read_json(run_dir / "record.json", {}),
+                    executor=TimedOutExecutor(),
+                )
 
             execution = server.read_json(run_dir / "execution.json", {})
             record = server.read_json(run_dir / "record.json", {})
@@ -91,7 +80,6 @@ class AnalysisTimeoutTests(unittest.TestCase):
             self.assertEqual((run_dir / "stdout.log").read_text(encoding="utf-8"), "codex stdout before timeout\n")
             self.assertEqual((run_dir / "stderr.log").read_text(encoding="utf-8"), "codex stderr before timeout\n")
             self.assertEqual((run_dir / "codex-events.jsonl").read_text(encoding="utf-8"), "existing event\n")
-            killpg.assert_called_once_with(FakeTimeoutProcess.pid, server.signal.SIGTERM)
 
 
 if __name__ == "__main__":

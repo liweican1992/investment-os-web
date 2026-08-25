@@ -13,6 +13,8 @@
     <link rel="stylesheet" href="market-snapshot.css" />
     <link rel="stylesheet" href="macro-context.css" />
     <link rel="stylesheet" href="trend-monitor.css" />
+    <link rel="stylesheet" href="conversation.css" />
+    <link rel="stylesheet" href="conversation-guardrail.css" />
   </head>
   <body>
     <div class="texture"></div>
@@ -34,7 +36,8 @@
           <button class="nav-item" data-view="studio"><span>03</span>手动分析</button>
           <button class="nav-item" data-view="history"><span>04</span>分析记录</button>
           <button class="nav-item" data-view="sources"><span>05</span>数据与工作区</button>
-          <button class="nav-item" id="nav-settings" data-view="settings" hidden><span>06</span>账号与密钥</button>
+          <button class="nav-item" data-view="conversation"><span>06</span>投资问答</button>
+          <button class="nav-item" id="nav-settings" data-view="settings" hidden><span>07</span>账号与密钥</button>
         </nav>
         <div class="sidebar-footer"><span class="live-dot"></span>LOCAL-FIRST<br /><b>FACT / VIEW / TEST</b></div>
       </aside>
@@ -96,6 +99,11 @@
           <div class="workspace-card"><p class="kicker">ACTIVE WORKSPACE</p><code id="workspace-path">—</code><div class="workspace-tree"><span>workspace.yaml</span><span>portfolios/<i>us.yaml · a-share.yaml · watchlists/</i></span><span>market-data/<i>按日期保存行情数据</i></span><span>analyses/<i>输入、执行记录、报告结果</i></span><span>journal/ · reports/ · backtests/ · exports/ · backups/ · logs/</span></div></div>
           <section id="openbb-service" class="openbb-service" aria-live="polite"></section>
           <div class="source-grid"><article><p class="kicker">美股第一期</p><h3>OpenBB 优先</h3><p>本机 OpenBB 运行时优先经其 yfinance 数据源获取日线；不可用或请求失败时才降级到直连 Yahoo Finance。每次行情记录实际来源与降级原因。</p></article><article><p class="kicker">A 股第一期</p><h3>公开源适配器</h3><p>新浪实时行情兜底；东方财富用于日线、财务摘要与公告。每次研究会记录抓取时间和来源。</p></article><article><p class="kicker">NEXT</p><h3>回测底座</h3><p>分析数据、决策日志和历史行情会分层保存，后续可先做观点验证，再做规则化策略回测。</p></article></div>
+        </section>
+
+        <section class="view" id="view-conversation">
+          <div class="page-heading"><div><p class="kicker">READ-ONLY INVESTMENT Q&A</p><h1>把问题，<em>问清楚。</em></h1></div><p class="lead">每个用户拥有独立会话；问答只读当前工作区，不修改持仓、观察池或交易流水。</p></div>
+          <div class="conversation-guardrail"><b>未验证问答</b><span>回答不会改写当前纪律、持仓或分析档案；如出现冲突，请重新发起研究后再由你手动采用。</span></div><div class="conversation-layout"><aside class="conversation-sidebar"><button class="primary-button large" id="new-conversation" type="button"><span>新建问答</span><span>＋</span></button><div class="conversation-filters" role="tablist" aria-label="会话筛选"><button class="conversation-filter active" data-conversation-filter="active" type="button">当前会话</button><button class="conversation-filter" data-conversation-filter="archived" type="button">已归档</button></div><div id="conversation-list" class="conversation-list"></div></aside><article class="conversation-panel"><header class="conversation-head"><div><p class="kicker">CURRENT THREAD</p><h2 id="conversation-title">选择一个会话</h2></div><div class="conversation-head-right"><span id="conversation-status" class="status-badge">未选择</span><div id="conversation-head-actions" class="conversation-head-actions"></div></div></header><div id="conversation-messages" class="conversation-messages"><p class="empty-state">从左侧新建会话，开始询问一只股票、一个投资假设或一份已有报告。</p></div><form id="conversation-form" class="conversation-form"><textarea id="conversation-input" maxlength="8000" placeholder="例如：结合我当前的持仓和最近的分析记录，下一步最需要验证什么？" disabled></textarea><div class="conversation-actions"><small>只读问答 · SDK · 不自动执行交易</small><div><button class="outline-button" id="cancel-conversation" type="button" disabled>取消回答</button><button class="primary-button" type="submit" disabled>发送问题 →</button></div></div></form></article></div>
         </section>
 
         <section class="view" id="view-settings">

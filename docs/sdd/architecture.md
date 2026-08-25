@@ -32,6 +32,35 @@ SEC-01 只加固本地产品边界，不增加认证或云端能力声明。公�
 
 任务之间不共享工作目录：每次运行继续只写入 `analyses/YYYY-MM-DD/<run-id>/` 下的 `context.json`、执行日志、来源和报告。未来托管版可将这一并发容量替换为租户级配额和分布式 worker，但不得改变单个 `AnalysisJob` 的目录隔离与归档契约。
 
+### 可替换分析执行器（AX-01）
+
+分析业务层只负责冻结输入、生成 Prompt、维护 `record.json` / `execution.json`、校验结构化输出和归档最终报告；进程启动、超时、终止、原始 stdout/stderr 与 Codex 事件保存属于 `AnalysisExecutor`。第一阶段提供三个稳定角色：
+
+```text
+AnalysisExecutor
+├── LocalCodexCliExecutor   # 生产默认；保持现有 codex exec 行为
+├── FakeAnalysisExecutor    # 确定性测试，不访问模型或网络
+└── CodexSdkExecutor        # Python 3.11 候选运行时；仅 discipline-draft 灰度
+```
+
+`ExecutionSpec` 只能引用当前工作区和本次 `run_dir` 下的允许输出路径；用户模型密钥仅以内存环境传入执行器，不得出现在对象 repr、Prompt、命令归档、事件或任务文件中。`ExecutionResult` 只返回状态、退出码、耗时和非敏感错误摘要。CLI 抽象完成后，现有 Prompt、Skill、`context.json`、`result.md`、超时和错误分类必须保持兼容。
+
+### Codex SDK 单类型灰度（M3）
+
+vm04 使用 `/disk1/liwc/venvs/investment-os-py311` 作为独立候选运行时，固定 `openai-codex==0.147.0`。生产进程仍以 `INVESTMENT_OS_ANALYSIS_EXECUTOR=cli` 为默认执行器，只有 `INVESTMENT_OS_SDK_ANALYSIS_TYPES=discipline-draft` 命中的任务通过 `CodexSdkExecutor`；allowlist 在代码中再次收敛，其他类型即使环境变量误填也继续走 CLI。
+
+SDK 适配器惰性导入 `openai_codex`，用 `CodexConfig`、`ApprovalMode.deny_all`、`Sandbox.workspace_write` 和 ephemeral Thread 创建 TurnHandle。SDK 初始化、Thread 创建或 TurnHandle 返回前的异常可以回退一次 CLI；TurnHandle 返回后不回退，避免重复模型调用。`stream()` 的原始通知写入 `codex-events.jsonl`，经环境值、API Key 字段和敏感模式递归脱敏；内部 `execution-events.jsonl` 只保存统一事件。取消和超时由后台监控调用 `TurnHandle.interrupt()`。
+
+M3 切换由 `scripts/vm04-investment-os-service.sh` 的四道门禁控制：Python/依赖候选验证、回环影子服务、人工构造且不含用户数据的真实 SDK 生命周期、应用树备份。任何门禁或健康检查失败都不切换；已切换服务可由脚本回滚至 Python 3.9 + `INVESTMENT_OS_ANALYSIS_EXECUTOR=cli` + 空 SDK allowlist。生产工作区与密钥路径只作为既有启动参数引用，不参与验证输入。
+
+### 统一执行事件与取消（AX-02）
+
+原始 `codex-events.jsonl` 继续作为后端专属审计记录；业务和网页只依赖新增的 `execution-events.jsonl`。内部事件采用 `investment-os/execution-event-v1`，以单调 `sequence` 支持 `after` 游标增量读取，首版事件类型限定为运行开始/完成/失败/取消、工具开始/完成和截断说明。原始命令、工具参数和环境变量不进入内部事件；未知但符合 schema 的未来事件可被读取，损坏 JSONL 行被局部忽略。
+
+运行中取消使用进程内活跃注册表，键为 `(workspace_root, run_id)`，值为当前执行的取消 Event。状态机为 `queued → cancelled` 与 `running → cancelling → cancelled`；终态和 `cancelling` 拒绝重复取消。CLI 执行器在轮询期间观察 Event，对整个进程组先发 SIGTERM，宽限期后再发 SIGKILL。服务重启无法恢复原子进程，因此 `cancelling` 直接归档为 `cancelled` 并写入 `run.cancelled`，不得重新排队。
+
+问答与投研执行保持双轨：`ConversationService` 只能通过服务端白名单只读工具读取当前用户事实；M4 首版以每条消息一个只读 SDK Turn、用户工作区会话档案和服务端轮询/取消实现，不使用共享常驻 app-server。需要长时间联网研究时必须显式创建现有 `AnalysisJob`。浏览器不得直接连接 Codex SDK/app-server，共享多用户凭证、跨工作区工具和由问答自动写 Portfolio/Journal 均被禁止。完整决策见 [ADR-0003](decisions/ADR-0003-codex-runtime-and-conversation-routing.md)。
+
 ## 2. 可携带的核心与可替换适配器
 
 当前实现是轻量单体服务，适合本地分发和快速迭代；不提前拆微服务。为支持两个阶段目标，后续功能必须依赖稳定的领域对象和任务档案契约，而不是浏览器、本机路径或 `subprocess` 的细节。

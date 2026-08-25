@@ -4,13 +4,16 @@ if (window.location.protocol === "file:") {
   window.location.replace("http://127.0.0.1:8766/");
 }
 
-const state = { dashboard: null, health: null, trendMonitor: null, trendFilter: "ALL", trendSymbol: null, market: "us", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null, auth: null };
+const state = { dashboard: null, health: null, trendMonitor: null, trendFilter: "ALL", trendSymbol: null, market: "us", marketData: null, analyses: [], selectedAnalysis: null, historyPage: 1, instrument: null, instrumentSearch: null, auth: null, conversations: [], conversation: null, conversationFilter: "active", conversationClientState: "idle", conversationPollingErrorShown: false };
 const marketLabel = { "a-share": "A 股", us: "美股" };
 const analysisLabel = { morning: "晨报", intraday: "盘中分析", "close-review": "收盘复盘", research: "单股深度研究", "discipline-draft": "交易纪律" };
-const statusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", blocked: "需要处理", cancelled: "已取消" };
-const executionStatusLabel = { queued: "排队中", running: "正在分析", completed: "已完成", failed: "分析失败", timed_out: "已超时", blocked: "需要处理", cancelled: "已取消" };
+const statusLabel = { queued: "排队中", running: "正在分析", cancelling: "正在取消", completed: "已完成", failed: "分析失败", blocked: "需要处理", cancelled: "已取消" };
+const executionStatusLabel = { queued: "排队中", running: "正在分析", cancelling: "正在取消", completed: "已完成", failed: "分析失败", timed_out: "已超时", blocked: "需要处理", cancelled: "已取消" };
 let marketSaveQueue = Promise.resolve();
 let trendDetailReturnFocus = null;
+let analysisProgressTimer = null;
+let analysisProgressRunId = null;
+let conversationPollTimer = null;
 const researchModes = {
   deep: { label: "完整深度研究", skill: "$investment-research + $uzi", summary: "商业模式、估值、风险与建仓条件的完整研究。", targetLabel: "目标标的", targetPlaceholder: { "a-share": "例如：600350 / 山东高速", us: "例如：NVDA / 英伟达" }, searchable: true },
   "buy-check": { label: "买入前检查", skill: "$investment-checklist", summary: "在首笔买入或加仓前，逐项核验质量、估值与风险。", targetLabel: "待检查标的", targetPlaceholder: { "a-share": "例如：601398 / 工商银行", us: "例如：AAPL / Apple" }, searchable: true },
@@ -50,6 +53,7 @@ const analysisKicker = (record) => (marketLabel[record.market] || record.market 
 const analysisStatusDetail = (record) => {
   if (record.status === "queued") return "正在排队，轮到后会自动开始分析。";
   if (record.status === "running") return "正在分析，完成后会显示结果。";
+  if (record.status === "cancelling") return "正在停止分析，任务档案和已产生日志仍会保留。";
   if (record.status === "completed") return "分析已完成，可打开查看结果。";
   if (record.status === "cancelled") return "任务已取消。";
   if (record.status === "failed") return "分析未完成，可打开记录查看处理建议。";
@@ -59,6 +63,7 @@ const analysisStatusDetail = (record) => {
 const analysisOutputMessage = (record, result) => {
   if (record.status === "queued") return "正在排队，轮到后会自动开始分析。";
   if (record.status === "running") return "正在分析，完成后会在这里显示报告。";
+  if (record.status === "cancelling") return "正在取消运行中的分析；已产生日志仍会保留。";
   if (record.status === "completed") return result || "分析已完成，但暂时没有可打开的报告；请查看分析记录。";
   return result || analysisStatusDetail(record) || "当前没有可展示的分析结果。";
 };
@@ -142,6 +147,8 @@ function updateGlobalRefreshControl(view = activeView()) {
 }
 
 function showView(view) {
+  if (view !== "history") stopAnalysisProgressPolling();
+  if (view !== "conversation") stopConversationPolling();
   document.querySelectorAll(".view").forEach((node) => node.classList.toggle("active", node.id === `view-${view}`));
   document.querySelectorAll("[data-view]").forEach((node) => node.classList.toggle("active", node.dataset.view === view));
   updateGlobalRefreshControl(view);
@@ -149,8 +156,249 @@ function showView(view) {
   if (view === "trends") renderTrendPanorama();
   if (view === "history") renderHistory();
   if (view === "studio") renderLiveAnalyses();
+  if (view === "conversation") loadConversations();
   if (view === "instrument" && state.instrument) renderInstrumentProfile();
   window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function conversationStatusLabel(status, archived = false) {
+  const label = ({ idle: "准备就绪", running: "正在回答", cancelling: "正在取消", completed: "已完成", failed: "回答失败", cancelled: "已取消" })[status] || "未选择";
+  return archived ? `已归档 · ${label}` : label;
+}
+
+function stopConversationPolling() {
+  if (conversationPollTimer) clearInterval(conversationPollTimer);
+  conversationPollTimer = null;
+}
+
+function renderConversationList() {
+  const root = $("#conversation-list");
+  if (!root) return;
+  document.querySelectorAll("[data-conversation-filter]").forEach((button) => button.classList.toggle("active", button.dataset.conversationFilter === state.conversationFilter));
+  if (!state.conversations.length) {
+    root.innerHTML = `<p class="empty-state compact">${state.conversationFilter === "archived" ? "还没有归档问答。" : "还没有问答记录。"}</p>`;
+    return;
+  }
+  root.innerHTML = state.conversations.map((item) => `<button class="conversation-row ${state.conversation?.id === item.id ? "selected" : ""}" data-conversation-id="${escapeHtml(item.id)}" type="button"><b>${escapeHtml(item.title || "新的投资问答")}</b><span>${conversationStatusLabel(item.status, item.archived)} · ${item.message_count || 0} 条消息${item.attempt_count ? ` · 第 ${item.attempt_count} 次尝试` : ""}</span></button>`).join("");
+  root.querySelectorAll("[data-conversation-id]").forEach((button) => button.addEventListener("click", () => selectConversation(button.dataset.conversationId)));
+}
+
+function renderConversation() {
+  const record = state.conversation;
+  const title = $("#conversation-title");
+  const status = $("#conversation-status");
+  const messages = $("#conversation-messages");
+  const input = $("#conversation-input");
+  const send = $("#conversation-form button[type=submit]");
+  const cancel = $("#cancel-conversation");
+  const headActions = $("#conversation-head-actions");
+  if (!title || !status || !messages || !input || !send || !cancel) return;
+  title.textContent = record?.title || "选择一个会话";
+  const clientStatus = state.conversationClientState === "submitting" ? "提交中…" : conversationStatusLabel(record?.status, record?.archived);
+  const connectionNote = state.conversationClientState === "connection_lost" ? " · 状态刷新中断，正在重试" : "";
+  status.textContent = `${clientStatus}${connectionNote}`;
+  status.className = `status-badge ${record?.status || ""} ${state.conversationClientState === "connection_lost" ? "connection-lost" : ""}`;
+  if (headActions) {
+    const busy = record?.status === "running" || record?.status === "cancelling" || state.conversationClientState === "submitting";
+    const retryable = ["failed", "cancelled"].includes(record?.status);
+    if (!record) headActions.innerHTML = "";
+    else if (record.archived) headActions.innerHTML = `<button class="outline-button compact" id="restore-conversation" type="button">恢复会话</button>`;
+    else if (busy) headActions.innerHTML = "";
+    else headActions.innerHTML = `${retryable ? `<button class="outline-button compact" id="retry-conversation" type="button">重新提交</button><button class="outline-button compact" id="edit-conversation" type="button">编辑后提问</button>` : ""}<button class="outline-button compact" id="archive-conversation" type="button">归档</button>`;
+    $("#archive-conversation")?.addEventListener("click", archiveConversation);
+    $("#restore-conversation")?.addEventListener("click", restoreConversation);
+    $("#retry-conversation")?.addEventListener("click", retryConversation);
+    $("#edit-conversation")?.addEventListener("click", editConversation);
+  }
+  if (!record) {
+    messages.innerHTML = `<p class="empty-state">从左侧新建会话，开始询问一只股票、一个投资假设或一份已有报告。</p>`;
+  } else if (!(record.messages || []).length) {
+    messages.innerHTML = `<p class="empty-state">会话已创建。你可以先问：当前组合最需要验证什么？</p>`;
+  } else {
+    messages.innerHTML = record.messages.map((message) => {
+      const content = String(message.content || "");
+      const conflict = message.role === "assistant" && /^潜在冲突/.test(content.trim());
+      const unverified = message.role === "assistant" && message.metadata?.verified === false;
+      const badge = unverified ? `<em class="conversation-message-badge ${conflict ? "conflict" : ""}">${conflict ? "潜在冲突 · 待验证" : "未验证"}</em>` : "";
+      return `<div class="conversation-message ${message.role === "user" ? "user" : "assistant"} ${conflict ? "conflict" : ""}"><span>${message.role === "user" ? "你" : "Codex"}</span>${badge}<p>${escapeHtml(content).replace(/\n/g, "<br />")}</p></div>`;
+    }).join("");
+    messages.scrollTop = messages.scrollHeight;
+  }
+  const busy = record?.status === "running" || record?.status === "cancelling";
+  const readOnly = !record || record.archived;
+  input.disabled = readOnly || busy || state.conversationClientState === "submitting";
+  send.disabled = readOnly || busy || state.conversationClientState === "submitting";
+  cancel.disabled = !record || record.archived || !busy || state.conversationClientState === "submitting";
+  if (record?.error) {
+    const failureTime = record.failed_at ? ` · ${escapeHtml(record.failed_at)}` : "";
+    messages.insertAdjacentHTML("beforeend", `<p class="conversation-error"><b>回答失败</b>${failureTime}<br />${escapeHtml(record.error)}</p>`);
+  } else if (record?.status === "cancelled") {
+    messages.insertAdjacentHTML("beforeend", `<p class="conversation-cancelled">本次回答已取消；没有追加回答内容，可以重新提交。</p>`);
+  }
+  if (state.conversationClientState === "submitting" || busy) {
+    const loadingText = record?.status === "cancelling" ? "正在取消…" : state.conversationClientState === "submitting" ? "提交中…" : "正在回答…";
+    messages.insertAdjacentHTML("beforeend", `<div class="conversation-loading" aria-live="polite"><span class="loading-dots">•••</span>${loadingText}</div>`);
+  }
+  renderConversationList();
+}
+
+async function loadConversations() {
+  try {
+    const archived = state.conversationFilter === "archived";
+    const result = await api(`/api/conversations?archived=${archived ? "true" : "false"}`);
+    state.conversations = result.items || [];
+    if (state.conversation && !state.conversations.some((item) => item.id === state.conversation.id)) {
+      stopConversationPolling();
+      state.conversation = null;
+      state.conversationClientState = "idle";
+    }
+    renderConversationList();
+    renderConversation();
+    if (!archived && state.conversation && ["running", "cancelling"].includes(state.conversation.status)) startConversationPolling();
+    if (!archived && !state.conversation) {
+      const active = state.conversations.find((item) => ["running", "cancelling"].includes(item.status));
+      if (active) await selectConversation(active.id);
+    }
+  } catch (error) { toast(userFacingError(error, "问答记录暂时无法读取，请稍后重试")); }
+}
+
+async function selectConversation(conversationId) {
+  stopConversationPolling();
+  state.conversationClientState = "idle";
+  state.conversationPollingErrorShown = false;
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(conversationId)}`);
+    state.conversation = result.conversation;
+    renderConversation();
+    if (state.conversation.status === "running" || state.conversation.status === "cancelling") startConversationPolling();
+  } catch (error) { toast(userFacingError(error, "会话暂时无法打开，请稍后重试")); }
+}
+
+async function createConversation() {
+  try {
+    state.conversationFilter = "active";
+    const result = await api("/api/conversations", { method: "POST", body: JSON.stringify({ title: "新的投资问答" }) });
+    state.conversation = result.conversation;
+    await loadConversations();
+    renderConversation();
+    $("#conversation-input")?.focus();
+  } catch (error) { toast(userFacingError(error, "新建问答暂时失败，请稍后重试")); }
+}
+
+function startConversationPolling() {
+  stopConversationPolling();
+  if (!state.conversation || state.conversation.archived) return;
+  state.conversationClientState = "polling";
+  let pollInFlight = false;
+  conversationPollTimer = setInterval(async () => {
+    if (!state.conversation) return;
+    if (pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const result = await api(`/api/conversations/${encodeURIComponent(state.conversation.id)}`);
+      state.conversation = result.conversation;
+      state.conversationClientState = "polling";
+      state.conversationPollingErrorShown = false;
+      renderConversation();
+      if (!["running", "cancelling"].includes(state.conversation.status)) { stopConversationPolling(); state.conversationClientState = "idle"; await loadConversations(); }
+    } catch (error) {
+      state.conversationClientState = "connection_lost";
+      renderConversation();
+      if (!state.conversationPollingErrorShown) {
+        state.conversationPollingErrorShown = true;
+        toast(userFacingError(error, "问答状态刷新中断，正在自动重试"));
+      }
+    } finally { pollInFlight = false; }
+  }, 900);
+}
+
+async function sendConversationMessage(event) {
+  event.preventDefault();
+  if (!state.conversation || state.conversation.archived || ["running", "cancelling"].includes(state.conversation.status) || state.conversationClientState === "submitting") return;
+  const input = $("#conversation-input");
+  const content = input.value.trim();
+  if (!content) return;
+  const model = state.auth?.credentials?.model || "gpt-5.6-terra";
+  input.value = "";
+  state.conversationClientState = "submitting";
+  renderConversation();
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(state.conversation.id)}/messages`, { method: "POST", body: JSON.stringify({ content, model }) });
+    state.conversation = result.conversation;
+    state.conversationClientState = "polling";
+    renderConversation();
+    startConversationPolling();
+  } catch (error) { input.value = content; state.conversationClientState = "idle"; renderConversation(); toast(userFacingError(error, "问题暂时无法发送，请稍后重试")); }
+}
+
+async function cancelConversation() {
+  if (!state.conversation || state.conversation.archived || !["running"].includes(state.conversation.status)) return;
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(state.conversation.id)}/cancel`, { method: "POST", body: "{}" });
+    state.conversation = result.conversation;
+    renderConversation();
+    startConversationPolling();
+  } catch (error) { toast(userFacingError(error, "取消问答暂时失败，请稍后重试")); }
+}
+
+function latestConversationQuestion() {
+  return [...(state.conversation?.messages || [])].reverse().find((message) => message.role === "user")?.content || "";
+}
+
+async function retryConversation() {
+  if (!state.conversation || state.conversation.archived || !["failed", "cancelled"].includes(state.conversation.status)) return;
+  const model = state.auth?.credentials?.model || state.conversation.model || "gpt-5.6-terra";
+  state.conversationClientState = "submitting";
+  renderConversation();
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(state.conversation.id)}/retry`, { method: "POST", body: JSON.stringify({ model }) });
+    state.conversation = result.conversation;
+    state.conversationClientState = "polling";
+    renderConversation();
+    startConversationPolling();
+  } catch (error) { state.conversationClientState = "idle"; renderConversation(); toast(userFacingError(error, "重新提交暂时失败，请稍后重试")); }
+}
+
+function editConversation() {
+  if (!state.conversation || state.conversation.archived || !["failed", "cancelled"].includes(state.conversation.status)) return;
+  const input = $("#conversation-input");
+  if (!input) return;
+  input.value = latestConversationQuestion();
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+async function archiveConversation() {
+  if (!state.conversation || state.conversation.archived || ["running", "cancelling"].includes(state.conversation.status)) return;
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(state.conversation.id)}/archive`, { method: "POST", body: "{}" });
+    state.conversation = result.conversation;
+    if (state.conversationFilter === "active") {
+      state.conversation = null;
+      await loadConversations();
+    } else renderConversation();
+  } catch (error) { toast(userFacingError(error, "归档会话暂时失败，请稍后重试")); }
+}
+
+async function restoreConversation() {
+  if (!state.conversation?.archived) return;
+  try {
+    const result = await api(`/api/conversations/${encodeURIComponent(state.conversation.id)}/restore`, { method: "POST", body: "{}" });
+    state.conversation = result.conversation;
+    if (state.conversationFilter === "archived") {
+      state.conversation = null;
+      await loadConversations();
+    } else renderConversation();
+  } catch (error) { toast(userFacingError(error, "恢复会话暂时失败，请稍后重试")); }
+}
+
+async function switchConversationFilter(filter) {
+  if (!["active", "archived"].includes(filter) || state.conversationFilter === filter) return;
+  stopConversationPolling();
+  state.conversationFilter = filter;
+  state.conversation = null;
+  state.conversationClientState = "idle";
+  await loadConversations();
 }
 
 function renderStatus() {
@@ -1021,7 +1269,7 @@ async function runAnalysis(payload) {
 
 function renderLiveAnalyses() {
   const root = $("#live-analyses");
-  const active = state.analyses.filter((record) => ["queued", "running", "failed", "blocked"].includes(record.status));
+  const active = state.analyses.filter((record) => ["queued", "running", "cancelling", "failed", "blocked"].includes(record.status));
   if (!active.length) {
     root.innerHTML = `<div class="queue-empty"><div><b>当前没有正在进行的分析。</b><span>已完成的报告会保存在分析记录中。</span></div><button class="quiet-button" data-open-history>打开分析记录 →</button></div>`;
     root.querySelector("[data-open-history]")?.addEventListener("click", () => showView("history"));
@@ -1083,7 +1331,63 @@ async function loadReportPreview(iframe, analysisId) {
   }
 }
 
+function stopAnalysisProgressPolling() {
+  if (analysisProgressTimer) window.clearTimeout(analysisProgressTimer);
+  analysisProgressTimer = null;
+  analysisProgressRunId = null;
+}
+
+function applyAnalysisProgressEvent(event) {
+  const root = $("[data-analysis-progress]");
+  if (!root) return;
+  const phase = root.querySelector("[data-progress-phase]");
+  const tool = root.querySelector("[data-progress-tool]");
+  const message = root.querySelector("[data-progress-message]");
+  const payload = event.payload || {};
+  if (event.type === "run.started" && phase) phase.textContent = "执行器已启动";
+  if (event.type === "tool.started") {
+    if (phase) phase.textContent = "正在调用工具";
+    if (tool) tool.textContent = payload.name || "工具调用";
+  }
+  if (event.type === "tool.completed") {
+    if (phase) phase.textContent = "工具步骤已完成";
+    if (tool) tool.textContent = `${payload.name || "工具调用"} · 已完成`;
+  }
+  if (event.type === "message.delta" && payload.text && message) message.textContent = payload.text;
+  if (event.type === "run.completed" && phase) phase.textContent = "正在归档结果";
+  if (event.type === "run.failed" && phase) phase.textContent = "执行未完成";
+  if (event.type === "run.cancelled" && phase) phase.textContent = "已取消";
+}
+
+function startAnalysisProgressPolling(id) {
+  stopAnalysisProgressPolling();
+  analysisProgressRunId = id;
+  let cursor = -1;
+  const poll = async () => {
+    if (analysisProgressRunId !== id || state.selectedAnalysis !== id || !$("[data-analysis-progress]")) return;
+    try {
+      const payload = await api(`/api/analyses/${encodeURIComponent(id)}/events?after=${cursor}`);
+      (payload.events || []).forEach(applyAnalysisProgressEvent);
+      cursor = Number.isInteger(payload.next_sequence) ? payload.next_sequence : cursor;
+      const phase = $("[data-progress-phase]");
+      if (payload.status === "cancelling" && phase) phase.textContent = "正在取消";
+      if (payload.terminal) {
+        stopAnalysisProgressPolling();
+        await loadAll();
+        if (state.selectedAnalysis === id) await showAnalysis(id);
+        return;
+      }
+    } catch (error) {
+      const message = $("[data-progress-message]");
+      if (message) message.textContent = "实时进度暂时不可用，任务仍会在后台继续；可稍后刷新详情。";
+    }
+    if (analysisProgressRunId === id) analysisProgressTimer = window.setTimeout(poll, 1200);
+  };
+  poll();
+}
+
 async function showAnalysis(id) {
+  stopAnalysisProgressPolling();
   try {
     state.selectedAnalysis = id;
     const data = await api(`/api/analyses/${encodeURIComponent(id)}`);
@@ -1092,8 +1396,8 @@ async function showAnalysis(id) {
     const execution = data.execution || {};
     const resultMeta = data.result_meta || {};
     const researchData = data.research_data || {};
-    const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : record.status === "running" ? "尚未完成" : "未记录（旧任务）";
-    const logLabels = { "context.json": "本次使用的数据", "prompt.md": "分析说明", "execution.json": "执行摘要", "result-meta.json": "结果记录", "research-sources.md": "来源记录", "summary.md": "执行摘要（简版）", "codex-events.jsonl": "过程记录", "stdout.log": "输出记录", "stderr.log": "错误记录" };
+    const elapsed = Number.isFinite(Number(execution.duration_seconds)) ? `${number(execution.duration_seconds)} 秒` : ["running", "cancelling"].includes(record.status) ? "尚未完成" : "未记录（旧任务）";
+    const logLabels = { "context.json": "本次使用的数据", "prompt.md": "分析说明", "execution.json": "执行摘要", "result-meta.json": "结果记录", "research-sources.md": "来源记录", "summary.md": "执行摘要（简版）", "execution-events.jsonl": "轻量进度事件", "codex-events.jsonl": "过程记录", "stdout.log": "输出记录", "stderr.log": "错误记录" };
     const logLinks = (data.logs || []).map((name) => `<a class="log-link-button" href="/api/analyses/${encodeURIComponent(record.id)}/logs/${encodeURIComponent(name)}" target="_blank" rel="noopener">${logLabels[name] || name} ↗</a>`).join("");
     const profile = resultMeta.execution_profile || execution.profile || record.execution_profile || {};
     const sources = resultMeta.research_sources || researchData.sources || {};
@@ -1102,11 +1406,14 @@ async function showAnalysis(id) {
     const errorPanel = errorSummary.code && errorSummary.code !== "none" ? `<div class="task-error"><b>${escapeHtml(errorSummary.label || "执行问题")}</b><span>${escapeHtml(errorSummary.next_step || "请查看执行日志。")}</span></div>` : "";
     const executionPanel = data.logs?.length ? `<details class="execution-history"><summary>分析过程 <span>${escapeHtml(executionStatusLabel[execution.status] || "状态未知")}</span></summary><div class="execution-meta"><span>开始：${escapeHtml(execution.started_at || record.started_at || "—")}</span><span>结束：${escapeHtml(execution.completed_at || "—")}</span><span>耗时：${elapsed}</span><span>退出码：${execution.exit_code ?? "—"}</span></div><div class="execution-profile"><span>入口：${escapeHtml(profile.runner || "codex exec")}</span><span>模型：${escapeHtml(profile.model || "—")}</span><span>沙箱：${escapeHtml(profile.sandbox || "—")}</span>${record.research_bundle_id ? `<span>数据包：${escapeHtml(record.research_bundle_id)}</span>` : ""}</div>${sourceSummary ? `<div class="execution-sources">${sourceSummary}</div>` : ""}<div class="execution-links">${logLinks}</div></details>` : `<p class="execution-history empty">这条记录没有保存分析过程日志。</p>`;
     const recoveryNotice = data.report_is_summary ? `<div class="task-error"><b>完整报告未保存</b><span>这条旧任务只保留了执行摘要。可用同一份原始数据重新生成完整报告，不会刷新或修改组合事实。</span></div>` : "";
-    const recoveryAction = record.status === "queued" ? `<button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">取消排队任务</button>` : data.report_is_summary ? `<button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button>` : ["failed", "blocked"].includes(record.status) ? `<button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用原始数据重试"}</button>` : "";
+    const isRunning = record.status === "running";
+    const isCancelling = record.status === "cancelling";
+    const progressPanel = isRunning || isCancelling ? `<section class="analysis-progress" data-analysis-progress><p class="kicker">LIVE PROGRESS</p><div class="analysis-progress-grid"><div><span>当前阶段</span><b data-progress-phase>${isCancelling ? "正在取消" : "正在执行"}</b></div><div><span>最新工具</span><b data-progress-tool>等待工具事件</b></div></div><p data-progress-message>${escapeHtml(record.status_detail || "正在读取执行进度…")}</p></section>` : "";
+    const recoveryAction = record.status === "queued" || isRunning ? `<button class="outline-button" data-cancel-analysis="${escapeHtml(record.id)}">${isRunning ? "取消运行任务" : "取消排队任务"}</button>` : isCancelling ? `<button class="outline-button" disabled>正在取消…</button>` : data.report_is_summary ? `<button class="primary-button" data-regenerate-analysis="${escapeHtml(record.id)}">重新生成完整报告</button>` : ["failed", "blocked"].includes(record.status) ? `<button class="primary-button" data-retry-analysis="${escapeHtml(record.id)}" ${Number(record.retry_count || 0) >= 1 ? "disabled" : ""}>${Number(record.retry_count || 0) >= 1 ? "已用完安全重试" : "使用原始数据重试"}</button>` : "";
     const deleteAction = ["completed", "failed", "blocked", "cancelled"].includes(record.status) ? `<button class="danger-button" data-delete-analysis="${escapeHtml(record.id)}">删除本条记录</button>` : "";
     const taskActions = recoveryAction || deleteAction ? `<div class="task-actions">${recoveryAction}${deleteAction}</div>` : "";
     const content = data.has_archived_report && !data.report_is_summary ? `<iframe class="report-preview" title="${escapeHtml(analysisTitle(record))} 报告" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>` : `<p class="detail-result">${escapeHtml(analysisOutputMessage(record, data.result)).replace(/\n/g, "<br />")}</p>`;
-    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${escapeHtml(analysisKicker(record))}</p><h2>${escapeHtml(record.target || analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${recoveryNotice}${taskActions}${executionPanel}${content}`;
+    $("#analysis-detail").innerHTML = `<div class="detail-head"><p class="kicker">${escapeHtml(analysisKicker(record))}</p><h2>${escapeHtml(record.target || analysisTitle(record))}</h2><div class="detail-code">${escapeHtml(record.created_at || "")} · ${escapeHtml(record.id || "")}</div>${openFile}</div>${errorPanel}${recoveryNotice}${taskActions}${progressPanel}${executionPanel}${content}`;
     if (data.has_archived_report && !data.report_is_summary) loadReportPreview($(".report-preview"), record.id);
     $("[data-open-report]")?.addEventListener("click", () => {
       window.open(`/reports/${encodeURIComponent(record.id)}`, "_blank", "noopener");
@@ -1116,13 +1423,16 @@ async function showAnalysis(id) {
     $("[data-regenerate-analysis]")?.addEventListener("click", () => regenerateAnalysis(record.id));
     $("[data-delete-analysis]")?.addEventListener("click", () => deleteAnalysis(record.id));
     renderHistory();
+    if (isRunning || isCancelling) startAnalysisProgressPolling(record.id);
   } catch (error) { toast(userFacingError(error, "分析详情暂时无法读取，请稍后重试")); }
 }
 
 async function cancelAnalysis(id) {
+  const confirmed = window.confirm("确定取消这项分析吗？\n\n任务档案和已产生日志仍会保留。");
+  if (!confirmed) return;
   try {
     await api(`/api/analyses/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" });
-    toast("任务已取消；本次使用的数据仍保留在本机");
+    toast("取消请求已提交；任务档案和已产生日志仍会保留");
     await loadAll();
     await showAnalysis(id);
   } catch (error) { toast(userFacingError(error, "任务暂时无法取消，请稍后重试")); }
@@ -1198,12 +1508,13 @@ function renderDisciplinePanel(data) {
   const drafts = Array.isArray(discipline.drafts) ? discipline.drafts : [];
   const draft = drafts.find((item) => !item.invalid) || null;
   const pending = discipline.pending || null;
-  if (!data.position) {
-    return `<section class="discipline-panel unsupported"><div><p class="kicker">CURRENT DISCIPLINE</p><h2>观察条件仍由观察池维护</h2><p>首版仅为真实持仓生成盘中纪律草案；观察标的请继续维护“首笔／触发条件”和“暂停／重审条件”。</p></div></section>`;
-  }
   const activeSource = versions.length ? versions[versions.length - 1].source : null;
-  const activeMeta = activeSource?.kind === "discipline-draft" ? `来自纪律草案 ${escapeHtml(activeSource.analysis_id || "—")}` : active ? "手动维护；修改会留下版本记录" : "尚未设置正式纪律";
-  const current = `<article class="discipline-current"><p class="kicker">CURRENT DISCIPLINE</p><h2>当前已确认纪律</h2><p class="discipline-plan ${active ? "configured" : "missing"}">${escapeHtml(active || "尚未设置。盘中分析会如实提示缺口，不从价格自动反推动作。")}</p><small>${activeMeta} · 共 ${versions.length} 个版本</small></article>`;
+  const watchMode = Boolean(discipline.watch_mode);
+  const activeMeta = versions.length ? (activeSource?.kind === "discipline-draft" ? `来自纪律草案 ${escapeHtml(activeSource.analysis_id || "—")}` : active ? (watchMode ? "观察池纪律；修改会留下版本记录" : "手动维护；修改会留下版本记录") : "尚未设置正式纪律") : watchMode ? (active ? "观察池纪律；修改会自动保存" : "尚未设置建仓纪律") : (activeSource?.kind === "discipline-draft" ? `来自纪律草案 ${escapeHtml(activeSource.analysis_id || "—")}` : active ? "手动维护；修改会留下版本记录" : "尚未设置正式纪律");
+  const current = `<article class="discipline-current"><p class="kicker">CURRENT DISCIPLINE</p><h2>${watchMode ? "当前建仓纪律" : "当前已确认纪律"}</h2><p class="discipline-plan ${active ? "configured" : "missing"}">${escapeHtml(active || (watchMode ? "尚未设置。先生成候选行动卡，审阅后用于建仓观察。" : "尚未设置。盘中分析会如实提示缺口，不从价格自动反推动作。"))}</p><small>${activeMeta} · 共 ${versions.length} 个版本</small></article>`;
+  if (!data.position && !watchMode) {
+    return `<section class="discipline-panel unsupported">${current}<div><p>该标的当前不在持仓或观察池中，暂不能生成纪律。</p></div></section>`;
+  }
   if (!discipline.can_generate) {
     return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">MODEL DRAFT</p><h2>ETF 暂不自动生成</h2><p>请在组合页手动维护盘中纪律；后续将扩展 ETF 的跟踪指数和基金规则模板。</p></article></section>`;
   }
@@ -1212,9 +1523,14 @@ function renderDisciplinePanel(data) {
       const pendingLabel = pending.status === "running" ? "正在生成交易纪律" : "交易纪律正在排队";
       return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD · ${escapeHtml(pending.status || "queued").toUpperCase()}</p><h2>${pendingLabel}</h2><p>${escapeHtml(pending.status_detail || "本机 Codex 正在依据本次行情、你的偏好和必要公开资料生成五项行动卡；完成后会显示在这里。")}</p><small>任务 ${escapeHtml(pending.id || "—")} · 生成期间不会修改当前纪律。</small></article></section>`;
     }
-    return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD</p><h2>还没有交易纪律</h2><p>先选择持仓定位与加减仓态度，再由本机 Codex 生成一张五项行动卡。生成与审阅都不会修改当前规则。</p><button class="primary-button" id="start-discipline-draft">生成交易纪律 →</button></article></section>`;
+  const draftTitle = watchMode ? "生成建仓纪律" : "生成交易纪律";
+  const draftDescription = watchMode ? "先生成候选五项建仓行动卡；只有你之后点击“采用”才会写入观察池纪律，不会自动建仓或修改持仓。" : "先选择持仓定位与加减仓态度，再由本机 Codex 生成一张五项行动卡。生成与审阅都不会修改当前规则。";
+  return `<section class="discipline-panel">${current}<article class="discipline-draft-state"><p class="kicker">ACTION CARD</p><h2>还没有${watchMode ? "建仓纪律" : "交易纪律"}</h2><p>${draftDescription}</p><button class="primary-button" id="start-discipline-draft">${draftTitle} →</button></article></section>`;
   }
-  const adopted = active && activeSource?.kind === "discipline-draft" && activeSource.analysis_id === draft.analysis_id;
+  const adopted = Boolean(active && (
+    (activeSource?.kind === "discipline-draft" && activeSource.analysis_id === draft.analysis_id)
+    || (watchMode && active === String(draft.proposed_intraday_plan || "").trim())
+  ));
   const rationale = (draft.rationale || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
   const validation = (draft.next_validation || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
   const gaps = (draft.data_gaps || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
@@ -1222,7 +1538,14 @@ function renderDisciplinePanel(data) {
     ? `<div class="discipline-action-card">${draft.action_card.map((item) => `<article><b>${escapeHtml(item.label || item.key || "规则")}</b>${item.price_zone ? `<strong>${escapeHtml(item.price_zone)}</strong>` : ""}<p>${escapeHtml(item.rule || "")}</p></article>`).join("")}</div>`
     : `<p class="discipline-plan proposed">${escapeHtml(draft.proposed_intraday_plan)}</p>`;
   const report = draft.has_archived_report ? `<a class="outline-button" href="/reports/${encodeURIComponent(draft.analysis_id)}" target="_blank" rel="noopener">查看草案报告 ↗</a>` : "";
-  return `<section class="discipline-panel">${current}<article class="discipline-draft-state ready"><div class="discipline-draft-head"><div><p class="kicker">ACTION CARD · ${adopted ? "ADOPTED" : "PENDING REVIEW"}</p><h2>${adopted ? "当前纪律已采用此行动卡" : "候选行动卡，等待你确认"}</h2></div><span>${escapeHtml(draft.generated_at || "—")}</span></div>${actionCard}<details class="discipline-evidence"><summary>查看生成依据、验证项与资料缺口</summary><div><b>生成依据</b><ul>${rationale}</ul></div><div><b>下一验证</b><ul>${validation}</ul></div>${gaps ? `<div><b>资料缺口</b><ul>${gaps}</ul></div>` : ""}<small>来源：${escapeHtml((draft.source_refs || []).join(" · "))}</small></details><div class="discipline-actions">${report}${adopted ? `<button class="outline-button" id="start-discipline-draft">生成新版行动卡</button>` : `<><button class="outline-button" id="start-discipline-draft">重新生成</button><button class="primary-button" id="apply-discipline-draft" data-discipline-draft="${escapeHtml(draft.analysis_id)}">采用这份纪律</button></>`}</div></article></section>`;
+  const needsWatchConditionSync = watchMode && (
+    !String(data.watch?.entry_condition || "").trim()
+    || !String(data.watch?.pause_condition || "").trim()
+  );
+  const syncWatchConditions = adopted && needsWatchConditionSync
+    ? `<button class="primary-button" id="apply-discipline-draft" data-discipline-draft="${escapeHtml(draft.analysis_id)}">从行动卡补充观察条件</button>`
+    : "";
+  return `<section class="discipline-panel">${current}<article class="discipline-draft-state ready"><div class="discipline-draft-head"><div><p class="kicker">ACTION CARD · ${adopted ? "ADOPTED" : "PENDING REVIEW"}</p><h2>${adopted ? "当前纪律已采用此行动卡" : "候选行动卡，等待你确认"}</h2></div><span>${escapeHtml(draft.generated_at || "—")}</span></div>${actionCard}<details class="discipline-evidence"><summary>查看生成依据、验证项与资料缺口</summary><div><b>生成依据</b><ul>${rationale}</ul></div><div><b>下一验证</b><ul>${validation}</ul></div>${gaps ? `<div><b>资料缺口</b><ul>${gaps}</ul></div>` : ""}<small>来源：${escapeHtml((draft.source_refs || []).join(" · "))}</small></details><div class="discipline-actions">${report}${adopted ? `${syncWatchConditions}<button class="outline-button" id="start-discipline-draft">生成新版行动卡</button>` : `<><button class="outline-button" id="start-discipline-draft">重新生成</button><button class="primary-button" id="apply-discipline-draft" data-discipline-draft="${escapeHtml(draft.analysis_id)}">采用这份纪律</button></>`}</div></article></section>`;
 }
 
 function renderInstrumentProfile() {
@@ -1334,7 +1657,8 @@ async function startInstrumentResearch() {
 async function startDisciplineDraft() {
   const instrument = state.instrument?.instrument;
   if (!instrument) return;
-  openModal(`<div class="modal-head"><p class="kicker">TRADING DISCIPLINE</p><h2>生成交易纪律</h2><p>为 ${escapeHtml(instrument.name)}（${escapeHtml(instrument.symbol)}）选择你的偏好。系统会生成候选五项行动卡；只有你之后点击“采用”才会改写当前纪律。</p></div><form id="discipline-generator-form" class="modal-form"><label>持仓定位<select name="position_intent"><option value="长期核心">长期核心</option><option value="条件持有">条件持有</option><option value="波段或待确认">波段或待确认</option></select></label><label>加仓态度<select name="add_policy"><option value="只给观察条件">只给观察条件（推荐）</option><option value="条件满足时允许加仓">条件满足时允许加仓</option><option value="暂不加仓">暂不加仓</option></select></label><label>减仓态度<select name="reduce_policy"><option value="估值或仓位过重时复核">估值或仓位过重时复核</option><option value="仅基本面恶化时复核">仅基本面恶化时复核</option></select></label><label class="full">特别要求（可选）<textarea name="special_request" maxlength="500" placeholder="例如：我更看重安全边际；不要把单日波动当成加仓信号。"></textarea><small>会随本次任务保存；最多 500 字。</small></label><p class="modal-footnote full">模型只生成持有、加仓、减仓、暂停、收盘验证五项行动规则。研究依据和来源保留在草案报告中。</p><div class="modal-actions"><button class="outline-button" type="button" data-modal-cancel>取消</button><button class="primary-button" type="submit">生成候选行动卡 →</button></div></form>`);
+  const watchMode = Boolean(state.instrument?.discipline?.watch_mode);
+  openModal(`<div class="modal-head"><p class="kicker">TRADING DISCIPLINE</p><h2>${watchMode ? "生成建仓纪律" : "生成交易纪律"}</h2><p>为 ${escapeHtml(instrument.name)}（${escapeHtml(instrument.symbol)}）选择你的偏好。系统会生成候选五项行动卡；只有你之后点击“采用”才会${watchMode ? "写入观察池纪律，不会自动建仓" : "改写当前纪律"}。</p></div><form id="discipline-generator-form" class="modal-form"><label>持仓定位<select name="position_intent"><option value="长期核心">长期核心</option><option value="条件持有">条件持有</option><option value="波段或待确认">波段或待确认</option></select></label><label>加仓态度<select name="add_policy"><option value="只给观察条件">只给观察条件（推荐）</option><option value="条件满足时允许加仓">条件满足时允许加仓</option><option value="暂不加仓">暂不加仓</option></select></label><label>减仓态度<select name="reduce_policy"><option value="估值或仓位过重时复核">估值或仓位过重时复核</option><option value="仅基本面恶化时复核">仅基本面恶化时复核</option></select></label><label class="full">特别要求（可选）<textarea name="special_request" maxlength="500" placeholder="例如：我更看重安全边际；不要把单日波动当成加仓信号。"></textarea><small>会随本次任务保存；最多 500 字。</small></label><p class="modal-footnote full">模型只生成持有、加仓、减仓、暂停、收盘验证五项行动规则。研究依据和来源保留在草案报告中。</p><div class="modal-actions"><button class="outline-button" type="button" data-modal-cancel>取消</button><button class="primary-button" type="submit">生成候选行动卡 →</button></div></form>`);
   const form = $("#discipline-generator-form");
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1362,13 +1686,19 @@ async function createDisciplineDraft(instrument, generatorPreferences) {
 async function applyDisciplineDraft(analysisId) {
   const instrument = state.instrument?.instrument;
   if (!instrument || !analysisId) return;
-  const confirmed = window.confirm("确认采用这份候选纪律吗？\n\n采用后会写入当前持仓的盘中纪律，并保留来源任务与版本记录；它不会改变数量、成本或交易流水。");
+  const watchMode = Boolean(state.instrument?.discipline?.watch_mode);
+  const confirmed = window.confirm(watchMode
+    ? "确认采用这份建仓纪律吗？\n\n采用后会写入观察池纪律；若首笔条件或暂停条件仍为空，还会从行动卡自动补充。不会覆盖已有人工内容，不会自动建仓或修改交易流水。"
+    : "确认采用这份候选纪律吗？\n\n采用后会写入当前持仓的盘中纪律，并保留来源任务与版本记录；它不会改变数量、成本或交易流水。");
   if (!confirmed) return;
   const button = $("#apply-discipline-draft");
   if (button) { button.disabled = true; button.textContent = "正在采用…"; }
   try {
-    await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts/${encodeURIComponent(analysisId)}/apply`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
-    toast("已采用候选纪律；后续盘中分析会使用这一已确认版本");
+    const result = await api(`/api/instruments/${encodeURIComponent(instrument.market)}/${encodeURIComponent(instrument.symbol)}/discipline-drafts/${encodeURIComponent(analysisId)}/apply`, { method: "POST", body: JSON.stringify({ confirmed: true }) });
+    const filledCount = Object.keys(result.filled_conditions || {}).length;
+    toast(watchMode
+      ? (filledCount ? "已采用建仓纪律；空缺的观察条件已按行动卡补充" : "已采用建仓纪律；已有观察条件保持不变")
+      : "已采用候选纪律；后续盘中分析会使用这一已确认版本");
     await loadAll();
     await openInstrument(instrument.market, instrument.symbol);
   } catch (error) {
@@ -1520,6 +1850,10 @@ $("#analysis-market").addEventListener("change", updateAnalysisForm);
 $("#research-mode").addEventListener("change", updateAnalysisForm);
 $("#close-review-network").addEventListener("change", updateAnalysisForm);
 $("#poll-runs").addEventListener("click", loadAll);
+$("#new-conversation")?.addEventListener("click", createConversation);
+$("#conversation-form")?.addEventListener("submit", sendConversationMessage);
+$("#cancel-conversation")?.addEventListener("click", cancelConversation);
+document.querySelectorAll("[data-conversation-filter]").forEach((button) => button.addEventListener("click", () => switchConversationFilter(button.dataset.conversationFilter)));
 $("#refresh-all").addEventListener("click", refreshGlobalControl);
 [$("#history-market"), $("#history-status")].forEach((control) => control.addEventListener("change", () => {
   state.historyPage = 1;

@@ -185,6 +185,34 @@ Codex 必须按仓库内置的 `$investment-os-intraday-analysis` 联网核验�
 
 **验收：** 完整深度研究采用 3600 秒，其余分析采用 1800 秒；两类默认值均有回归测试；执行记录包含实际 `timeout_seconds`；模拟超时时既正确标记任务又保留已写日志；现有进程组终止、任务隔离和安全重试语义不变。
 
+### AX-01 可替换分析执行器
+
+现有分析任务的业务契约不得继续直接依赖 `subprocess.Popen`。系统必须定义 `AnalysisExecutor`、`ExecutionSpec` 与 `ExecutionResult`，把 Codex 进程启动、超时、终止和原始输出保存从任务状态、Prompt 生成及报告校验中分离。首个生产实现仍使用现有 `codex exec` 命令，默认行为、联网配置、进程组终止、档案路径和错误分类不得改变；同时提供不访问模型、网络或用户真实数据的 Fake 执行器用于任务生命周期测试。
+
+执行器只能处理当前用户工作区及本次任务目录的显式路径。用户模型 API Key 只能以内存环境传入当前执行，不得进入对象 repr、`record.json`、`execution.json`、Prompt、事件、stdout 或 stderr。生产环境默认选择 CLI 执行器；Fake 只能由测试或显式开发配置启用。
+
+**验收：** CLI 抽象前后的命令、超时、SIGTERM/SIGKILL、stdout/stderr、`codex-events.jsonl`、报告校验和最终任务状态具有回归测试；Fake 可确定性覆盖成功、失败、超时、取消与结果缺失；现有分析、认证、重试和多用户工作区测试全部通过；未安装任何未来 SDK 时服务仍可正常启动。
+
+### AX-02 统一执行事件与运行中取消
+
+执行器必须把不同后端的原始事件映射为项目内部 `execution-events.jsonl`，同时完整保留现有 `codex-events.jsonl`。内部事件只允许记录阶段、非敏感工具名称和截断说明，不得保存命令参数、环境变量或模型密钥。网页通过 `GET /api/analyses/<run-id>/events?after=<sequence>` 增量读取当前用户任务的事件，单次最多 200 条；损坏行不得使整个任务详情失败。
+
+排队任务可直接取消；运行中任务进入 `cancelling`，执行器向独立进程组发送终止信号后归档为 `cancelled`。活跃任务以 `workspace_root + run_id` 为键，禁止跨工作区取消。取消后保留冻结输入、任务档案和已产生日志，不生成伪完成报告；服务重启遇到 `cancelling` 必须归档为已取消，不能重新入队。
+
+**验收：** 内部事件读写、游标和 200 条上限有契约测试；未知合法事件保留、损坏 JSONL 行忽略；CLI 原始事件映射不泄露命令或 Key；事件 API 不能跨工作区；排队取消、运行中取消、重复取消拒绝与重启恢复均有测试；网页可显示当前阶段、最新工具和最近说明，并明确提示取消后档案与日志仍保留。
+
+### AX-03 Codex SDK 灰度与 CLI 回退
+
+Codex SDK 只能在 Python 3.11 候选运行时通过候选专项、影子服务、无密钥且不发真实模型/网络请求的 `per-user-sdk-contract` 合约门禁和应用备份后启用。预部署合约门禁至少运行 `test_codex_sdk_executor.py`、`test_analysis_executor.py` 和 `test_fake_analysis_executor.py`，显式移除 `COMPANY_API_KEY`/`OPENAI_API_KEY`，不执行真实模型调用；marker 的 `network=not-used` 仅表示合约测试未使用网络，不表示 OS 级网络隔离。M3 的实际灰度配置为 `INVESTMENT_OS_ANALYSIS_EXECUTOR=cli` 与 `INVESTMENT_OS_SDK_ANALYSIS_TYPES=discipline-draft`；服务端还会把 SDK 类型收敛到 `discipline-draft`，防止误配置扩大范围。其他分析继续使用 CLI。
+
+SDK 初始化、Thread 创建或 TurnHandle 返回前失败时只允许执行一次 CLI 回退；TurnHandle 已返回后的流错误、超时、取消或结果缺失均不得回退。原始 SDK 通知写入既有 `codex-events.jsonl` 并递归脱敏环境密钥，内部事件只暴露统一的运行、消息和工具阶段。`execution.json` 保存实际 `executor` 与 `executor_version`，不保存 Prompt 或环境变量。
+
+vm04 脚本通过独立 Python 路径、候选/影子/SDK 用户上下文合约/备份四道门禁切换；切换失败自动回到 Python 3.9 + 纯 CLI。部署后的真实 SDK 验证只能由已登录用户主动发起 discipline-draft canary，沿对应用户 vault 临时注入 `COMPANY_API_KEY`；不得要求服务器全局 Key，Sol 不读取明文 Key。2026-08-24 已切换 vm04 到 Python 3.11.16，生产仍以 CLI 为默认执行器，仅 discipline-draft 灰度 SDK；登录用户 canary 已由 `codex-sdk 0.147.0` 完成并生成有效五项草案。M4 新增的问答使用独立的只读 SDK Turn 和用户工作区会话档案，不扩大分析任务 SDK 灰度，也不引入共享 app-server；用户验收仍是独立完成条件。
+
+### QA-01 只读大模型问答与分析委派
+
+普通问答使用独立 Conversation Service 和服务端白名单只读工具；M4 首版已支持用户隔离会话、消息归档、SDK 只读 Turn、轮询和取消。需要联网核验、Skill 或长报告时，只能在用户确认后创建现有 AnalysisJob；问答模型不得直接写持仓、观察池或交易流水，也不得获得任意文件或 shell 工具。
+
 ### MD-01 可追溯行情源适配器
 
 不同市场的行情请求必须先经过可替换适配器。美股在本机 OpenBB API 运行时优先调用 OpenBB，并记录其下游 provider；单项请求失败才降级到直连 Yahoo Finance。A 股继续使用已经验证的公开适配器，直到 OpenBB 的 A 股 provider 经单独验证。快照必须区分实际来源、降级原因和数据计算基准，不能只因 OpenBB 服务运行就声称数据来自 OpenBB。
